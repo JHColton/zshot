@@ -161,3 +161,27 @@ test "unsupported image format is rejected" {
         screenshooter.captureActive(a, mock.backend(), .{}),
     );
 }
+
+test "RGBX64 frame is converted to 8-bit BGRA" {
+    const a = std.testing.allocator;
+    // 2x1 RGBX64: opaque red, then opaque green. 16-bit halfwords, LE.
+    var payload: [16]u8 = undefined;
+    const red = [8]u8{ 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff };
+    const green = [8]u8{ 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0xff, 0xff };
+    @memcpy(payload[0..8], &red);
+    @memcpy(payload[8..16], &green);
+
+    var mock = Mock{
+        .payload = &payload,
+        .width = 2,
+        .height = 1,
+        .stride = 16,
+        .format = 16,
+    };
+    var frame = try screenshooter.captureActive(a, mock.backend(), .{});
+    defer frame.deinit();
+
+    try std.testing.expectEqual(@as(u32, 8), frame.stride);
+    try std.testing.expectEqual(@as(u32, 5), frame.format);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 255, 0, 255, 0, 255 }, frame.pixels);
+}
