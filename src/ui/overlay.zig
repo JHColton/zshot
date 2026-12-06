@@ -52,6 +52,10 @@ const Child = struct {
     subsurface: u32,
     viewport: u32,
     attached: ?u32 = null,
+    pos_x: i32 = 0,
+    pos_y: i32 = 0,
+    vp_w: i32 = 0,
+    vp_h: i32 = 0,
 };
 
 const Overlay = struct {
@@ -88,6 +92,10 @@ const Overlay = struct {
     dragging: bool = false,
     built: bool = false,
     frame_cb: ?u32 = null,
+    badge_text: [64]u8 = undefined,
+    badge_len: usize = 0,
+    badge_scale: i32 = 0,
+    badge_used: badge_mod.TextRect = .{ .w = 0, .h = 0 },
 
     fn scaleX(self: *const Overlay) f64 {
         if (self.logical_w <= 0) return 1;
@@ -482,10 +490,24 @@ fn setViewport(app: *App, child: *Child, src: ?selection.Rect, dst_w: i32, dst_h
             .{ .fixed = toFixed(s.h) },
         });
     }
-    app.req(child.viewport, &protocol.wp_viewport.iface, protocol.wp_viewport.Request.set_destination, &.{
-        .{ .int = dst_w },
-        .{ .int = dst_h },
+    if (child.vp_w != dst_w or child.vp_h != dst_h) {
+        app.req(child.viewport, &protocol.wp_viewport.iface, protocol.wp_viewport.Request.set_destination, &.{
+            .{ .int = dst_w },
+            .{ .int = dst_h },
+        });
+        child.vp_w = dst_w;
+        child.vp_h = dst_h;
+    }
+}
+
+fn setPosition(app: *App, child: *Child, x: i32, y: i32) void {
+    if (child.pos_x == x and child.pos_y == y) return;
+    app.req(child.subsurface, &protocol.wl_subsurface.iface, protocol.wl_subsurface.Request.set_position, &.{
+        .{ .int = x },
+        .{ .int = y },
     });
+    child.pos_x = x;
+    child.pos_y = y;
 }
 
 fn currentRect(app: *App) selection.Rect {
@@ -544,7 +566,6 @@ fn refresh(app: *App) void {
     // pacing signal, so a 60 Hz and a 75 Hz output each refresh at their rate.
     if (ov.frame_cb == null) requestFrame(app, ov);
     const rect = currentRect(app);
-    const old = app.prev_rect;
     ov.sel_rect = rect;
 
     if (rect.isEmpty()) {
@@ -553,7 +574,9 @@ fn refresh(app: *App) void {
         showSelection(app, ov, rect);
     }
 
-    damageState(app, ov, old, rect, app.prev_ptr, .{ .x = app.pointer.x, .y = app.pointer.y });
+    // Subsurface moves/resizes are damaged by the compositor; the parent only
+    // needs a tiny damage to be presented and fire the frame callback.
+    damageRect(app, ov, .{ .x = 0, .y = 0, .w = 1, .h = 1 });
     app.req(ov.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.commit, &.{});
     app.flush();
     app.prev_rect = rect;
@@ -586,10 +609,7 @@ fn showSelection(app: *App, ov: *Overlay, rect: selection.Rect) void {
 
     setAttached(app, ov.sel, ov.sel_buffer);
     setViewport(app, ov.sel, src, rect.w, rect.h);
-    app.req(ov.sel.subsurface, &protocol.wl_subsurface.iface, protocol.wl_subsurface.Request.set_position, &.{
-        .{ .int = rect.x },
-        .{ .int = rect.y },
-    });
+    setPosition(app, ov.sel, rect.x, rect.y);
     commitChild(app, ov.sel, rect.w, rect.h);
 
     const bw = @max(app.cfg.border_width, 1);
@@ -603,10 +623,7 @@ fn showSelection(app: *App, ov: *Overlay, rect: selection.Rect) void {
         const s = strips[i];
         setAttached(app, b, app.solid.buffer(App.solid_border));
         setViewport(app, b, null, s.w, s.h);
-        app.req(b.subsurface, &protocol.wl_subsurface.iface, protocol.wl_subsurface.Request.set_position, &.{
-            .{ .int = s.x },
-            .{ .int = s.y },
-        });
+        setPosition(app, b, s.x, s.y);
         commitChild(app, b, s.w, s.h);
     }
 
@@ -615,17 +632,11 @@ fn showSelection(app: *App, ov: *Overlay, rect: selection.Rect) void {
         const horiz = selection.Rect{ .x = 0, .y = app.pointer.y - @divTrunc(bw, 2), .w = ov.logical_w, .h = bw };
         setAttached(app, ov.cross[0], app.solid.buffer(App.solid_cross));
         setViewport(app, ov.cross[0], null, vert.w, vert.h);
-        app.req(ov.cross[0].subsurface, &protocol.wl_subsurface.iface, protocol.wl_subsurface.Request.set_position, &.{
-            .{ .int = vert.x },
-            .{ .int = vert.y },
-        });
+        setPosition(app, ov.cross[0], vert.x, vert.y);
         commitChild(app, ov.cross[0], vert.w, vert.h);
         setAttached(app, ov.cross[1], app.solid.buffer(App.solid_cross));
         setViewport(app, ov.cross[1], null, horiz.w, horiz.h);
-        app.req(ov.cross[1].subsurface, &protocol.wl_subsurface.iface, protocol.wl_subsurface.Request.set_position, &.{
-            .{ .int = horiz.x },
-            .{ .int = horiz.y },
-        });
+        setPosition(app, ov.cross[1], horiz.x, horiz.y);
         commitChild(app, ov.cross[1], horiz.w, horiz.h);
     }
 
@@ -634,7 +645,13 @@ fn showSelection(app: *App, ov: *Overlay, rect: selection.Rect) void {
         const text = std.fmt.bufPrint(&buf, "{d} x {d}", .{ pr.w, pr.h }) catch return;
         const ratio = ov.scaleX();
         const s: i32 = @max(1, @as(i32, @intFromFloat(@ceil(ratio))));
-        const used = ov.badge_obj.render(text, s);
+        if (s != ov.badge_scale or text.len != ov.badge_len or !std.mem.eql(u8, ov.badge_text[0..ov.badge_len], text)) {
+            ov.badge_used = ov.badge_obj.render(text, s);
+            @memcpy(ov.badge_text[0..text.len], text);
+            ov.badge_len = text.len;
+            ov.badge_scale = s;
+        }
+        const used = ov.badge_used;
         if (used.w == 0 or used.h == 0) return;
         setAttached(app, ov.badge, ov.badge_obj.buffer);
         app.req(ov.badge.viewport, &protocol.wp_viewport.iface, protocol.wp_viewport.Request.set_source, &.{
@@ -655,10 +672,7 @@ fn showSelection(app: *App, ov: *Overlay, rect: selection.Rect) void {
         var by: i32 = rect.y + 8;
         if (bx + dw > ov.logical_w) bx = @max(0, ov.logical_w - dw - 8);
         if (by + dh > ov.logical_h) by = @max(0, rect.y - dh - 8);
-        app.req(ov.badge.subsurface, &protocol.wl_subsurface.iface, protocol.wl_subsurface.Request.set_position, &.{
-            .{ .int = bx },
-            .{ .int = by },
-        });
+        setPosition(app, ov.badge, bx, by);
         commitChild(app, ov.badge, dw, dh);
     }
 }
@@ -671,32 +685,6 @@ fn damageRect(app: *App, ov: *Overlay, r: selection.Rect) void {
         .{ .int = r.w },
         .{ .int = r.h },
     });
-}
-
-fn damageState(
-    app: *App,
-    ov: *Overlay,
-    old: selection.Rect,
-    new: selection.Rect,
-    old_ptr: Point,
-    new_ptr: Point,
-) void {
-    const bw = @max(app.cfg.border_width, 1) + 2;
-    const exp = struct {
-        fn e(r: selection.Rect, b: i32) selection.Rect {
-            if (r.isEmpty()) return .{};
-            return .{ .x = r.x - b, .y = r.y - b, .w = r.w + 2 * b, .h = r.h + 2 * b };
-        }
-    }.e;
-    damageRect(app, ov, exp(old, bw));
-    damageRect(app, ov, exp(new, bw));
-    if (app.cfg.crosshair) {
-        const w = @max(app.cfg.border_width, 1);
-        damageRect(app, ov, .{ .x = old_ptr.x - w, .y = 0, .w = 2 * w, .h = ov.logical_h });
-        damageRect(app, ov, .{ .x = new_ptr.x - w, .y = 0, .w = 2 * w, .h = ov.logical_h });
-        damageRect(app, ov, .{ .x = 0, .y = old_ptr.y - w, .w = ov.logical_w, .h = 2 * w });
-        damageRect(app, ov, .{ .x = 0, .y = new_ptr.y - w, .w = ov.logical_w, .h = 2 * w });
-    }
 }
 
 fn findBySurface(app: *App, surface: u32) ?*Overlay {
