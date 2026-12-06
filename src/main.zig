@@ -17,7 +17,7 @@ const overlay_mod = @import("ui/overlay.zig");
 
 pub const version = "0.1.0";
 
-const Mode = enum { overlay, capture_file, selftest, setup, version, help, print_config };
+const Mode = enum { overlay, capture_file, selftest, setup, version, help, print_config, probe };
 
 const Cli = struct {
     mode: Mode = .overlay,
@@ -65,6 +65,7 @@ fn usage() void {
         \\  --capture-file PATH      Capture the active screen to PATH (no overlay)
         \\  --print-config           Print effective configuration and exit
         \\  --demo                   Overlay + selection with synthetic frames (no capture)
+        \\  --probe                  Low-level Wayland connect + global registry dump
         \\  --selftest               Diagnose Wayland/D-Bus/KWin capture
         \\  --setup                  Install the .desktop authorization for KWin
         \\  --verbose                Verbose diagnostics
@@ -118,6 +119,8 @@ fn parseArgs(a: std.mem.Allocator, init: std.process.Init.Minimal, cli: *Cli) !b
             cli.demo = true;
         } else if (std.mem.eql(u8, arg, "--selftest")) {
             cli.mode = .selftest;
+        } else if (std.mem.eql(u8, arg, "--probe")) {
+            cli.mode = .probe;
         } else if (std.mem.eql(u8, arg, "--setup")) {
             cli.mode = .setup;
         } else if (std.mem.eql(u8, arg, "--print-config")) {
@@ -190,8 +193,13 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) u8 {
             break :blk 0;
         },
         .version => blk: {
-            var buf: [128]u8 = undefined;
-            const msg = std.fmt.bufPrint(&buf, "zshot {s}\n", .{version}) catch "zshot\n";
+            var buf: [160]u8 = undefined;
+            const msg = std.fmt.bufPrint(&buf, "zshot {s} (zig {d}.{d}.{d})\n", .{
+                version,
+                builtin.zig_version.major,
+                builtin.zig_version.minor,
+                builtin.zig_version.patch,
+            }) catch "zshot\n";
             csys.writeFd(1, msg) catch {};
             break :blk 0;
         },
@@ -203,6 +211,7 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) u8 {
         },
         .setup => runSetup(a),
         .selftest => runSelftest(a, init),
+        .probe => runProbe(a, init),
         .capture_file => runCaptureFile(a, cli),
         .overlay => runOverlay(a, cli),
     };
@@ -258,6 +267,21 @@ fn describeCaptureError(e: anyerror) u8 {
             return 4;
         },
     }
+}
+
+fn connectClientOrDiagnose(
+    a: std.mem.Allocator,
+    display: ?[]const u8,
+    runtime_dir: ?[]const u8,
+) ?*wlclient.Client {
+    return wlclient.Client.connect(a, display, runtime_dir, null, null) catch |e| {
+        explainWaylandConnectError(e);
+        log.info("running low-level Wayland probe...", .{});
+        wlclient.probe(a, display, runtime_dir) catch |pe| {
+            log.err("probe failed: {s}", .{@errorName(pe)});
+        };
+        return null;
+    };
 }
 
 fn openBackend() bus.Error!sd_bus.SdBus {
@@ -408,8 +432,31 @@ fn runSetup(a: std.mem.Allocator) u8 {
     return 0;
 }
 
+fn runProbe(a: std.mem.Allocator, init: std.process.Init.Minimal) u8 {
+    log.info("zshot {s} probe (zig {d}.{d}.{d})", .{
+        version,
+        builtin.zig_version.major,
+        builtin.zig_version.minor,
+        builtin.zig_version.patch,
+    });
+    printWaylandDiagnostics();
+    wlclient.probe(a, env(init, "WAYLAND_DISPLAY"), env(init, "XDG_RUNTIME_DIR")) catch |e| {
+        log.err("probe failed: {s}", .{@errorName(e)});
+        return 3;
+    };
+    log.info("probe: OK", .{});
+    return 0;
+}
+
 fn runSelftest(a: std.mem.Allocator, init: std.process.Init.Minimal) u8 {
-    log.info("zshot {s} selftest ({s}-{s})", .{ version, @tagName(builtin.os.tag), @tagName(builtin.cpu.arch) });
+    log.info("zshot {s} selftest (zig {d}.{d}.{d}, {s}-{s})", .{
+        version,
+        builtin.zig_version.major,
+        builtin.zig_version.minor,
+        builtin.zig_version.patch,
+        @tagName(builtin.os.tag),
+        @tagName(builtin.cpu.arch),
+    });
 
     var problems: u8 = 0;
     if (env(init, "WAYLAND_DISPLAY")) |v| {
@@ -430,16 +477,11 @@ fn runSelftest(a: std.mem.Allocator, init: std.process.Init.Minimal) u8 {
         log.info("DBUS_SESSION_BUS_ADDRESS not set (sd-bus will use the default user bus)", .{});
     }
 
-    const client = wlclient.Client.connect(
+    const client = connectClientOrDiagnose(
         a,
         env(init, "WAYLAND_DISPLAY"),
         env(init, "XDG_RUNTIME_DIR"),
-        null,
-        null,
-    ) catch |e| {
-        explainWaylandConnectError(e);
-        return 3;
-    };
+    ) orelse return 3;
     defer client.deinit();
     log.info("wayland: connected", .{});
     for (client.outputs.items) |o| {

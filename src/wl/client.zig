@@ -6,6 +6,7 @@
 const std = @import("std");
 const wire = @import("wire.zig");
 const protocol = @import("protocol");
+const log = @import("../log.zig");
 
 pub const Global = struct {
     name: u32,
@@ -340,5 +341,76 @@ pub const Client = struct {
         } else if (opcode == protocol.zxdg_output_v1.Event.done) {
             out.described = true;
         }
+    }
+};
+
+/// Low-level connection probe used when the full client cannot start. It only
+/// connects, requests the registry and lists globals, so failures point at a
+/// specific stage (socket, framing, or missing globals).
+pub fn probe(a: std.mem.Allocator, display: ?[]const u8, runtime_dir: ?[]const u8) !void {
+    log.info("probe: connecting (WAYLAND_DISPLAY={s}, XDG_RUNTIME_DIR={s})", .{
+        display orelse "(unset)", runtime_dir orelse "(unset)",
+    });
+    const tr = a.create(wire.UnixTransport) catch return error.OutOfMemory;
+    tr.* = wire.UnixTransport.init(display, runtime_dir) catch |e| {
+        log.err("probe: socket connect failed: {s}", .{@errorName(e)});
+        return e;
+    };
+    defer tr.close();
+    log.info("probe: socket connected", .{});
+
+    var ctx = ProbeCtx{ .a = a };
+    var conn = wire.Connection.init(a, tr.transport(), &ctx, ProbeCtx.event) catch |e| {
+        log.err("probe: connection init failed: {s}", .{@errorName(e)});
+        return e;
+    };
+    defer conn.deinit();
+
+    const reg = conn.getRegistry() catch |e| {
+        log.err("probe: get_registry request failed: {s}", .{@errorName(e)});
+        return e;
+    };
+    _ = reg;
+    log.info("probe: sent get_registry; waiting for globals", .{});
+    conn.roundtrip() catch |e| {
+        log.err("probe: registry roundtrip failed: {s}", .{@errorName(e)});
+        if (conn.errorMessage().len > 0) {
+            log.err("probe: compositor error {d}: {s}", .{ conn.errorCode(), conn.errorMessage() });
+        }
+        return e;
+    };
+    log.info("probe: registry roundtrip ok, {d} global(s)", .{ctx.globals.items.len});
+    for (ctx.globals.items) |g| {
+        log.info("  {s} version {d}", .{ g.interface, g.version });
+    }
+
+    const required = [_][]const u8{
+        "wl_compositor", "wl_shm",                 "wl_subcompositor",
+        "xdg_wm_base",   "zxdg_output_manager_v1", "wl_seat",
+        "wp_viewporter", "wl_data_device_manager",
+    };
+    for (required) |name| {
+        var found = false;
+        for (ctx.globals.items) |g| {
+            if (std.mem.eql(u8, g.interface, name)) found = true;
+        }
+        if (!found) log.err("probe: required global '{s}' is MISSING", .{name});
+    }
+}
+
+const ProbeCtx = struct {
+    a: std.mem.Allocator,
+    globals: std.ArrayList(ProbeGlobal) = .empty,
+
+    const ProbeGlobal = struct { interface: []const u8, version: u32 };
+
+    fn event(ctx: ?*anyopaque, proxy: wire.Proxy, opcode: u16, args: []const wire.Value) void {
+        const self: *ProbeCtx = @ptrCast(@alignCast(ctx.?));
+        if (proxy.iface != &protocol.wl_registry.iface) return;
+        if (opcode != protocol.wl_registry.Event.global) return;
+        if (args.len < 3) return;
+        const iface = args[1].string orelse return;
+        const copy = self.a.dupe(u8, iface) catch return;
+        self.globals.append(self.a, .{ .interface = copy, .version = args[2].uint }) catch {};
     }
 };
