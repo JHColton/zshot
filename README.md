@@ -141,6 +141,7 @@ Shift/Ctrl modifiers.
 | `KWin refused the capture: not authorized` | `zshot --setup`, then `kbuildsycoca6` or re-login |
 | `could not load libsystemd.so.0` | install `systemd-libs` (normally present) |
 | `WAYLAND_DISPLAY / XDG_RUNTIME_DIR are not set` | run inside the Plasma session, not a bare SSH shell |
+| `Wayland connect failed: SocketNotFound / ConnectionRefused / PermissionDenied` | wrong session socket; `zshot --selftest` prints `XDG_SESSION_TYPE`, the runtime dir and which `wayland-*` sockets exist. Use a Konsole in the Wayland session, not SSH/sudo/Flatpak/toolbox. A stale `WAYLAND_DISPLAY` can usually be ignored (zshot scans `wayland-0..9`) |
 | Overlay appears but keys don't work | the window needs focus; click the overlay once. Dragging still works |
 | Capture is black / stale | run `zshot --selftest` and report the output |
 | `no field named 'debug' in enum 'builtin.optimizemode'` | old checkout/Zig ≥0.16 required; `git pull` and use Zig 0.16+ |

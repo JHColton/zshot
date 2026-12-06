@@ -106,8 +106,10 @@ pub fn connectUnix(path: []const u8, abstract: bool) !fd_t {
     if (rc < 0) {
         const e = errnoOf(rc);
         return switch (e) {
-            .NOENT, .CONNREFUSED => error.NotConnected,
-            .ACCES, .PERM => error.AccessDenied,
+            .NOENT => error.SocketNotFound,
+            .CONNREFUSED => error.ConnectionRefused,
+            .ACCES, .PERM => error.PermissionDenied,
+            .NOTSOCK => error.SocketNotFound,
             else => error.ConnectFailed,
         };
     }

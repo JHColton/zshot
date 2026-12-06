@@ -71,15 +71,47 @@ pub const Transport = struct {
 pub const UnixTransport = struct {
     fd: csys.fd_t,
 
+    /// Connect to the Wayland socket. Tries `display` first, then scans
+    /// wayland-0..wayland-9 in the runtime directory (covers a missing or stale
+    /// WAYLAND_DISPLAY, e.g. terminals started outside the session).
     pub fn init(display: ?[]const u8, runtime_dir: ?[]const u8) !UnixTransport {
-        const name = display orelse "wayland-0";
-        var path_buf: [108]u8 = undefined;
+        var last_err: anyerror = error.WaylandUnavailable;
+
+        if (display) |name| {
+            if (name.len > 0) {
+                if (tryName(name, runtime_dir)) |t| {
+                    return t;
+                } else |e| {
+                    last_err = e;
+                }
+            }
+        }
+        if (runtime_dir != null) {
+            var i: u32 = 0;
+            while (i < 10) : (i += 1) {
+                var name_buf: [24]u8 = undefined;
+                const name = std.fmt.bufPrint(&name_buf, "wayland-{d}", .{i}) catch continue;
+                if (display) |d| {
+                    if (std.mem.eql(u8, d, name)) continue;
+                }
+                if (tryName(name, runtime_dir)) |t| {
+                    return t;
+                } else |e| {
+                    last_err = e;
+                }
+            }
+        }
+        return last_err;
+    }
+
+    fn tryName(name: []const u8, runtime_dir: ?[]const u8) !UnixTransport {
+        var path_buf: [110]u8 = undefined;
         var abstract = false;
         var path: []const u8 = undefined;
 
-        if (name.len > 0 and name[0] == '/') {
+        if (name[0] == '/') {
             path = name;
-        } else if (name.len > 0 and name[0] == '@') {
+        } else if (name[0] == '@') {
             abstract = true;
             path = name[1..];
         } else {

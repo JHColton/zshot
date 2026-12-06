@@ -264,19 +264,66 @@ fn openBackend() bus.Error!sd_bus.SdBus {
     return sd_bus.SdBus.open();
 }
 
-fn envWaylandMissing() bool {
-    const display = csys.getenvStr("WAYLAND_DISPLAY");
-    const runtime = csys.getenvStr("XDG_RUNTIME_DIR");
-    return display == null or runtime == null;
-}
-
 fn requireWayland() bool {
-    if (envWaylandMissing()) {
+    if (csys.getenvStr("XDG_RUNTIME_DIR") == null) {
         log.err("WAYLAND_DISPLAY / XDG_RUNTIME_DIR are not set", .{});
         log.info("run zshot from a terminal inside your Plasma Wayland session", .{});
         return false;
     }
     return true;
+}
+
+fn printWaylandDiagnostics() void {
+    const display = csys.getenvStr("WAYLAND_DISPLAY");
+    const runtime = csys.getenvStr("XDG_RUNTIME_DIR");
+    const session = csys.getenvStr("XDG_SESSION_TYPE");
+    const session_id = csys.getenvStr("XDG_SESSION_ID");
+    log.info("WAYLAND_DISPLAY={s}", .{display orelse "(unset)"});
+    log.info("XDG_RUNTIME_DIR={s}", .{runtime orelse "(unset)"});
+    log.info("XDG_SESSION_TYPE={s}", .{session orelse "(unset)"});
+    if (session_id) |id| log.info("XDG_SESSION_ID={s}", .{id});
+    log.info("uid={d}", .{csys.uid()});
+
+    if (runtime) |dir| {
+        var i: u32 = 0;
+        var found: usize = 0;
+        while (i < 10) : (i += 1) {
+            var pbuf: [160]u8 = undefined;
+            const p = std.fmt.bufPrint(&pbuf, "{s}/wayland-{d}", .{ dir, i }) catch continue;
+            var zbuf: [161]u8 = undefined;
+            if (p.len >= zbuf.len) continue;
+            @memcpy(zbuf[0..p.len], p);
+            zbuf[p.len] = 0;
+            if (csys.pathExists(@ptrCast(&zbuf))) {
+                log.info("wayland socket {s}: present", .{p});
+                found += 1;
+            }
+        }
+        if (found == 0) log.info("no wayland-* sockets in {s}", .{dir});
+    }
+    if (display) |d| {
+        if (d.len > 0 and d[0] == '/') {
+            var zbuf: [256]u8 = undefined;
+            if (d.len < zbuf.len) {
+                @memcpy(zbuf[0..d.len], d);
+                zbuf[d.len] = 0;
+                log.info("absolute WAYLAND_DISPLAY {s}: {s}", .{ d, if (csys.pathExists(@ptrCast(&zbuf))) "present" else "MISSING" });
+            }
+        }
+    }
+}
+
+fn explainWaylandConnectError(e: anyerror) void {
+    log.err("Wayland connect failed: {s}", .{@errorName(e)});
+    printWaylandDiagnostics();
+    switch (e) {
+        error.PermissionDenied, error.AccessDenied => log.info("the socket exists but is not accessible; are you running as another user / with sudo?", .{}),
+        error.ConnectionRefused => log.info("a stale WAYLAND_DISPLAY socket is present; log out and back in, or unset WAYLAND_DISPLAY", .{}),
+        error.SocketNotFound, error.NotConnected => log.info("no Wayland socket found; check that this terminal belongs to the Plasma Wayland session", .{}),
+        else => {},
+    }
+    log.info("verify: `echo $XDG_SESSION_TYPE` must print wayland, not x11", .{});
+    log.info("run zshot from Konsole inside the session (not ssh, sudo, or a container)", .{});
 }
 
 fn runCaptureFile(a: std.mem.Allocator, cli: Cli) u8 {
@@ -390,8 +437,7 @@ fn runSelftest(a: std.mem.Allocator, init: std.process.Init.Minimal) u8 {
         null,
         null,
     ) catch |e| {
-        log.err("Wayland connect failed: {s}", .{@errorName(e)});
-        log.info("this must run inside a Plasma Wayland session", .{});
+        explainWaylandConnectError(e);
         return 3;
     };
     defer client.deinit();
