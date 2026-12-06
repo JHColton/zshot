@@ -367,6 +367,7 @@ fn buildChrome(app: *App, ov: *Overlay) !void {
         .{ .int = 0 },
         .{ .int = 0 },
     });
+    commitChild(app, ov.dim, ov.logical_w, ov.logical_h);
     prev = ov.dim.surface;
 
     ov.sel = try addChild(app, ov, prev, null);
@@ -448,6 +449,18 @@ fn addChild(app: *App, ov: *Overlay, above: u32, buffer: ?u32) !*Child {
     return child;
 }
 
+fn commitChild(app: *App, child: *Child, w: i32, h: i32) void {
+    if (w > 0 and h > 0) {
+        app.req(child.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.damage, &.{
+            .{ .int = 0 },
+            .{ .int = 0 },
+            .{ .int = w },
+            .{ .int = h },
+        });
+    }
+    app.req(child.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.commit, &.{});
+}
+
 fn setAttached(app: *App, child: *Child, buffer: ?u32) void {
     if (child.attached == buffer) return;
     app.req(child.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.attach, &.{
@@ -510,9 +523,17 @@ fn refresh(app: *App) void {
 
 fn hideSelection(app: *App, ov: *Overlay) void {
     setAttached(app, ov.sel, null);
-    for (ov.borders) |b| setAttached(app, b, null);
-    for (ov.cross) |x| setAttached(app, x, null);
+    app.req(ov.sel.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.commit, &.{});
+    for (ov.borders) |b| {
+        setAttached(app, b, null);
+        app.req(b.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.commit, &.{});
+    }
+    for (ov.cross) |x| {
+        setAttached(app, x, null);
+        app.req(x.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.commit, &.{});
+    }
     setAttached(app, ov.badge, null);
+    app.req(ov.badge.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.commit, &.{});
 }
 
 fn showSelection(app: *App, ov: *Overlay, rect: selection.Rect) void {
@@ -530,6 +551,7 @@ fn showSelection(app: *App, ov: *Overlay, rect: selection.Rect) void {
         .{ .int = rect.x },
         .{ .int = rect.y },
     });
+    commitChild(app, ov.sel, rect.w, rect.h);
 
     const bw = @max(app.cfg.border_width, 1);
     const strips = [4]selection.Rect{
@@ -546,6 +568,7 @@ fn showSelection(app: *App, ov: *Overlay, rect: selection.Rect) void {
             .{ .int = s.x },
             .{ .int = s.y },
         });
+        commitChild(app, b, s.w, s.h);
     }
 
     if (app.cfg.crosshair) {
@@ -557,12 +580,14 @@ fn showSelection(app: *App, ov: *Overlay, rect: selection.Rect) void {
             .{ .int = vert.x },
             .{ .int = vert.y },
         });
+        commitChild(app, ov.cross[0], vert.w, vert.h);
         setAttached(app, ov.cross[1], app.solid.buffer(App.solid_cross));
         setViewport(app, ov.cross[1], null, horiz.w, horiz.h);
         app.req(ov.cross[1].subsurface, &protocol.wl_subsurface.iface, protocol.wl_subsurface.Request.set_position, &.{
             .{ .int = horiz.x },
             .{ .int = horiz.y },
         });
+        commitChild(app, ov.cross[1], horiz.w, horiz.h);
     }
 
     if (app.cfg.show_size) {
@@ -595,6 +620,7 @@ fn showSelection(app: *App, ov: *Overlay, rect: selection.Rect) void {
             .{ .int = bx },
             .{ .int = by },
         });
+        commitChild(app, ov.badge, dw, dh);
     }
 }
 
