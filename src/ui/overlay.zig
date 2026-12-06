@@ -83,10 +83,15 @@ const Overlay = struct {
 
     dim: *Child = undefined,
     sel: *Child = undefined,
-    borders: [4]*Child = undefined,
-    cross: [2]*Child = undefined,
+    chrome: *Child = undefined,
     badge: *Child = undefined,
     badge_obj: *badge_mod.Badge = undefined,
+    chrome_pool: *shm.Pool = undefined,
+    chrome_buffer: u32 = 0,
+    chrome_map: []align(std.heap.page_size_min) u8 = undefined,
+    chrome_stride: u32 = 0,
+    chrome_old_border: [4]selection.Rect = .{ .{}, .{}, .{}, .{} },
+    chrome_old_cross: [2]selection.Rect = .{ .{}, .{} },
 
     sel_rect: selection.Rect = .{},
     dragging: bool = false,
@@ -155,6 +160,7 @@ pub const App = struct {
             teardownOverlay(self, ov);
             if (ov.built) {
                 ov.badge_obj.deinit();
+                ov.chrome_pool.deinit();
                 ov.pool.deinit();
             }
         }
@@ -383,14 +389,19 @@ fn buildChrome(app: *App, ov: *Overlay) !void {
     ov.sel = try addChild(app, ov, prev, null);
     prev = ov.sel.surface;
 
-    for (0..ov.borders.len) |i| {
-        ov.borders[i] = try addChild(app, ov, prev, null);
-        prev = ov.borders[i].surface;
-    }
-    for (0..ov.cross.len) |i| {
-        ov.cross[i] = try addChild(app, ov, prev, null);
-        prev = ov.cross[i].surface;
-    }
+    ov.chrome = try addChild(app, ov, prev, null);
+    prev = ov.chrome.surface;
+    ov.chrome_stride = @intCast(ov.logical_w * 4);
+    const chrome_size = @as(usize, ov.chrome_stride) * @as(usize, @intCast(ov.logical_h));
+    ov.chrome_pool = try shm.createPool(app.a, c, chrome_size);
+    @memset(ov.chrome_pool.map, 0);
+    ov.chrome_map = ov.chrome_pool.map;
+    ov.chrome_buffer = try shm.createBuffer(app.a, c, ov.chrome_pool.id, 0, @intCast(ov.logical_w), @intCast(ov.logical_h), ov.chrome_stride, 0);
+    setAttached(app, ov.chrome, ov.chrome_buffer);
+    setViewport(app, ov.chrome, .{ .x = 0, .y = 0, .w = ov.logical_w, .h = ov.logical_h }, ov.logical_w, ov.logical_h);
+    setPosition(app, ov.chrome, 0, 0);
+    commitChild(app, ov.chrome, ov.logical_w, ov.logical_h);
+
     ov.badge = try addChild(app, ov, prev, null);
     ov.badge_obj = try badge_mod.Badge.init(app.a, c);
     app.req(ov.badge.viewport, &protocol.wp_viewport.iface, protocol.wp_viewport.Request.set_source, &.{
@@ -583,17 +594,85 @@ fn refresh(app: *App) void {
     app.prev_ptr = .{ .x = app.pointer.x, .y = app.pointer.y };
 }
 
+const ChromeColor = struct { b: u8, g: u8, r: u8, a: u8 };
+
+fn chromeFill(ov: *Overlay, r: selection.Rect, c: ChromeColor) void {
+    const x0 = @max(r.x, 0);
+    const y0 = @max(r.y, 0);
+    const x1 = @min(r.x + r.w, ov.logical_w);
+    const y1 = @min(r.y + r.h, ov.logical_h);
+    if (x0 >= x1 or y0 >= y1) return;
+    var y = y0;
+    while (y < y1) : (y += 1) {
+        var x = x0;
+        const row = @as(usize, @intCast(y)) * ov.chrome_stride;
+        while (x < x1) : (x += 1) {
+            const off = row + @as(usize, @intCast(x)) * 4;
+            ov.chrome_map[off + 0] = c.b;
+            ov.chrome_map[off + 1] = c.g;
+            ov.chrome_map[off + 2] = c.r;
+            ov.chrome_map[off + 3] = c.a;
+        }
+    }
+}
+
+fn chromeDamage(app: *App, ov: *Overlay, r: selection.Rect) void {
+    const x0 = @max(r.x, 0);
+    const y0 = @max(r.y, 0);
+    const x1 = @min(r.x + r.w, ov.logical_w);
+    const y1 = @min(r.y + r.h, ov.logical_h);
+    if (x0 >= x1 or y0 >= y1) return;
+    app.req(ov.chrome.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.damage, &.{
+        .{ .int = x0 },
+        .{ .int = y0 },
+        .{ .int = x1 - x0 },
+        .{ .int = y1 - y0 },
+    });
+}
+
+fn setChrome(app: *App, ov: *Overlay, strips: [4]selection.Rect, cross: [2]selection.Rect, crosshair: bool) void {
+    const clear = ChromeColor{ .b = 0, .g = 0, .r = 0, .a = 0 };
+    const border = ChromeColor{ .b = 255, .g = 255, .r = 255, .a = 255 };
+    const cross_col = ChromeColor{ .b = 160, .g = 160, .r = 160, .a = 160 };
+
+    for (ov.chrome_old_border) |r| {
+        chromeFill(ov, r, clear);
+        chromeDamage(app, ov, r);
+    }
+    for (ov.chrome_old_cross) |r| {
+        chromeFill(ov, r, clear);
+        chromeDamage(app, ov, r);
+    }
+    for (strips) |r| {
+        chromeFill(ov, r, border);
+        chromeDamage(app, ov, r);
+    }
+    if (crosshair) {
+        for (cross) |r| {
+            chromeFill(ov, r, cross_col);
+            chromeDamage(app, ov, r);
+        }
+    }
+    ov.chrome_old_border = strips;
+    ov.chrome_old_cross = if (crosshair) cross else .{ .{}, .{} };
+    app.req(ov.chrome.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.commit, &.{});
+}
+
 fn hideSelection(app: *App, ov: *Overlay) void {
     setAttached(app, ov.sel, null);
     app.req(ov.sel.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.commit, &.{});
-    for (ov.borders) |b| {
-        setAttached(app, b, null);
-        app.req(b.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.commit, &.{});
+    const clear = ChromeColor{ .b = 0, .g = 0, .r = 0, .a = 0 };
+    for (ov.chrome_old_border) |r| {
+        chromeFill(ov, r, clear);
+        chromeDamage(app, ov, r);
     }
-    for (ov.cross) |x| {
-        setAttached(app, x, null);
-        app.req(x.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.commit, &.{});
+    for (ov.chrome_old_cross) |r| {
+        chromeFill(ov, r, clear);
+        chromeDamage(app, ov, r);
     }
+    ov.chrome_old_border = .{ .{}, .{}, .{}, .{} };
+    ov.chrome_old_cross = .{ .{}, .{} };
+    app.req(ov.chrome.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.commit, &.{});
     setAttached(app, ov.badge, null);
     app.req(ov.badge.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.commit, &.{});
 }
@@ -619,26 +698,9 @@ fn showSelection(app: *App, ov: *Overlay, rect: selection.Rect) void {
         .{ .x = rect.x - bw, .y = rect.y, .w = bw, .h = rect.h }, // left
         .{ .x = rect.x + rect.w, .y = rect.y, .w = bw, .h = rect.h }, // right
     };
-    for (ov.borders, 0..) |b, i| {
-        const s = strips[i];
-        setAttached(app, b, app.solid.buffer(App.solid_border));
-        setViewport(app, b, null, s.w, s.h);
-        setPosition(app, b, s.x, s.y);
-        commitChild(app, b, s.w, s.h);
-    }
-
-    if (app.cfg.crosshair) {
-        const vert = selection.Rect{ .x = app.pointer.x - @divTrunc(bw, 2), .y = 0, .w = bw, .h = ov.logical_h };
-        const horiz = selection.Rect{ .x = 0, .y = app.pointer.y - @divTrunc(bw, 2), .w = ov.logical_w, .h = bw };
-        setAttached(app, ov.cross[0], app.solid.buffer(App.solid_cross));
-        setViewport(app, ov.cross[0], null, vert.w, vert.h);
-        setPosition(app, ov.cross[0], vert.x, vert.y);
-        commitChild(app, ov.cross[0], vert.w, vert.h);
-        setAttached(app, ov.cross[1], app.solid.buffer(App.solid_cross));
-        setViewport(app, ov.cross[1], null, horiz.w, horiz.h);
-        setPosition(app, ov.cross[1], horiz.x, horiz.y);
-        commitChild(app, ov.cross[1], horiz.w, horiz.h);
-    }
+    const vert = selection.Rect{ .x = app.pointer.x - @divTrunc(bw, 2), .y = 0, .w = bw, .h = ov.logical_h };
+    const horiz = selection.Rect{ .x = 0, .y = app.pointer.y - @divTrunc(bw, 2), .w = ov.logical_w, .h = bw };
+    setChrome(app, ov, strips, .{ vert, horiz }, app.cfg.crosshair);
 
     if (app.cfg.show_size) {
         var buf: [64]u8 = undefined;
@@ -752,7 +814,7 @@ fn teardownOverlay(app: *App, ov: *Overlay) void {
         app.client.conn.destroyProxy(id);
         ov.frame_cb = null;
     }
-    for ([_]*Child{ ov.dim, ov.sel, ov.borders[0], ov.borders[1], ov.borders[2], ov.borders[3], ov.cross[0], ov.cross[1], ov.badge }) |child| {
+    for ([_]*Child{ ov.dim, ov.sel, ov.chrome, ov.badge }) |child| {
         app.req(child.subsurface, &protocol.wl_subsurface.iface, protocol.wl_subsurface.Request.destroy, &.{});
         app.req(child.viewport, &protocol.wp_viewport.iface, protocol.wp_viewport.Request.destroy, &.{});
         app.req(child.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.destroy, &.{});
