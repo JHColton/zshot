@@ -318,10 +318,10 @@ fn buildChrome(app: *App, ov: *Overlay) !void {
     // Parent viewport shows the frozen frame at the full logical size.
     ov.viewport = try createViewport(app, ov.surface);
     app.req(ov.viewport, &protocol.wp_viewport.iface, protocol.wp_viewport.Request.set_source, &.{
-        .{ .int = 0 },
-        .{ .int = 0 },
-        .{ .int = @intCast(ov.frame.width) },
-        .{ .int = @intCast(ov.frame.height) },
+        .{ .fixed = toFixed(0) },
+        .{ .fixed = toFixed(0) },
+        .{ .fixed = toFixed(@intCast(ov.frame.width)) },
+        .{ .fixed = toFixed(@intCast(ov.frame.height)) },
     });
     app.req(ov.viewport, &protocol.wp_viewport.iface, protocol.wp_viewport.Request.set_destination, &.{
         .{ .int = ov.logical_w },
@@ -383,10 +383,10 @@ fn buildChrome(app: *App, ov: *Overlay) !void {
     ov.badge = try addChild(app, ov, prev, null);
     ov.badge_obj = try badge_mod.Badge.init(app.a, c);
     app.req(ov.badge.viewport, &protocol.wp_viewport.iface, protocol.wp_viewport.Request.set_source, &.{
-        .{ .int = 0 },
-        .{ .int = 0 },
-        .{ .int = 1 },
-        .{ .int = 1 },
+        .{ .fixed = toFixed(0) },
+        .{ .fixed = toFixed(0) },
+        .{ .fixed = toFixed(1) },
+        .{ .fixed = toFixed(1) },
     });
     app.req(ov.badge.viewport, &protocol.wp_viewport.iface, protocol.wp_viewport.Request.set_destination, &.{
         .{ .int = 1 },
@@ -461,10 +461,10 @@ fn setAttached(app: *App, child: *Child, buffer: ?u32) void {
 fn setViewport(app: *App, child: *Child, src: ?selection.Rect, dst_w: i32, dst_h: i32) void {
     if (src) |s| {
         app.req(child.viewport, &protocol.wp_viewport.iface, protocol.wp_viewport.Request.set_source, &.{
-            .{ .int = s.x },
-            .{ .int = s.y },
-            .{ .int = s.w },
-            .{ .int = s.h },
+            .{ .fixed = toFixed(s.x) },
+            .{ .fixed = toFixed(s.y) },
+            .{ .fixed = toFixed(s.w) },
+            .{ .fixed = toFixed(s.h) },
         });
     }
     app.req(child.viewport, &protocol.wp_viewport.iface, protocol.wp_viewport.Request.set_destination, &.{
@@ -574,10 +574,10 @@ fn showSelection(app: *App, ov: *Overlay, rect: selection.Rect) void {
         if (used.w == 0 or used.h == 0) return;
         setAttached(app, ov.badge, ov.badge_obj.buffer);
         app.req(ov.badge.viewport, &protocol.wp_viewport.iface, protocol.wp_viewport.Request.set_source, &.{
-            .{ .int = 0 },
-            .{ .int = 0 },
-            .{ .int = @intCast(used.w) },
-            .{ .int = @intCast(used.h) },
+            .{ .fixed = toFixed(0) },
+            .{ .fixed = toFixed(0) },
+            .{ .fixed = toFixed(@intCast(used.w)) },
+            .{ .fixed = toFixed(@intCast(used.h)) },
         });
         var dw: i32 = @intCast(used.w / @as(u32, @intCast(s)));
         var dh: i32 = @intCast(used.h / @as(u32, @intCast(s)));
@@ -653,6 +653,10 @@ fn overlayByToplevel(app: *App, id: u32) ?*Overlay {
         if (ov.toplevel == id) return ov;
     }
     return null;
+}
+
+fn toFixed(v: i32) i32 {
+    return v * 256;
 }
 
 fn fixedToInt(v: i32) i32 {

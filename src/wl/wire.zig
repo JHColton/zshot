@@ -278,8 +278,13 @@ pub fn encodeMessage(
     try appendU16(out, a, opcode);
     try appendU16(out, a, 0); // size placeholder
 
-    for (params, args) |p, v| {
-        if (!kindMatches(p.kind, v)) return Error.InvalidArgKind;
+    for (params, args, 0..) |p, v, i| {
+        if (!kindMatches(p.kind, v)) {
+            log.err("wire: {s} request {d} arg {d}: expected {s}, got {s}", .{
+                iface.name, opcode, i, @tagName(p.kind), @tagName(v),
+            });
+            return Error.InvalidArgKind;
+        }
         switch (v) {
             .int => |x| try appendU32(out, a, @bitCast(x)),
             .uint => |x| try appendU32(out, a, x),
