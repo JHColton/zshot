@@ -841,6 +841,9 @@ pub fn run(app: *App) !void {
 pub fn teardown(app: *App) void {
     for (app.overlays.items) |ov| teardownOverlay(app, ov);
     app.flush();
+    // Let the compositor process the unmaps/destroys before the caller frees
+    // the shm pools or exits; otherwise a stale frame can linger briefly.
+    app.client.roundtrip() catch {};
 }
 
 fn teardownOverlay(app: *App, ov: *Overlay) void {
@@ -849,6 +852,15 @@ fn teardownOverlay(app: *App, ov: *Overlay) void {
         app.client.conn.destroyProxy(id);
         ov.frame_cb = null;
     }
+
+    // Unmap first so the frozen frame/dim never flashes while children go away.
+    app.req(ov.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.attach, &.{
+        .{ .object = null },
+        .{ .int = 0 },
+        .{ .int = 0 },
+    });
+    app.req(ov.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.commit, &.{});
+
     for ([_]*Child{ ov.canvas, ov.badge }) |child| {
         app.req(child.subsurface, &protocol.wl_subsurface.iface, protocol.wl_subsurface.Request.destroy, &.{});
         app.req(child.viewport, &protocol.wp_viewport.iface, protocol.wp_viewport.Request.destroy, &.{});
@@ -858,6 +870,10 @@ fn teardownOverlay(app: *App, ov: *Overlay) void {
     app.req(ov.xdg_surface, &protocol.xdg_surface.iface, protocol.xdg_surface.Request.destroy, &.{});
     app.req(ov.viewport, &protocol.wp_viewport.iface, protocol.wp_viewport.Request.destroy, &.{});
     app.req(ov.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.destroy, &.{});
+
+    app.req(ov.canvas_buffer, &protocol.wl_buffer.iface, protocol.wl_buffer.Request.destroy, &.{});
+    app.req(ov.badge_obj.buffer, &protocol.wl_buffer.iface, protocol.wl_buffer.Request.destroy, &.{});
+    app.req(ov.frame_buffer, &protocol.wl_buffer.iface, protocol.wl_buffer.Request.destroy, &.{});
     ov.built = false;
 }
 
