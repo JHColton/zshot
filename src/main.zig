@@ -15,7 +15,7 @@ const wlclient = @import("wl/client.zig");
 const clipboard = @import("wl/clipboard.zig");
 const overlay_mod = @import("ui/overlay.zig");
 
-pub const version = "0.1.18";
+pub const version = "0.1.19";
 
 const Mode = enum { overlay, capture_file, selftest, setup, version, help, print_config, probe };
 
@@ -629,11 +629,6 @@ fn runOverlay(a: std.mem.Allocator, cli: Cli) u8 {
             log.err("could not save screenshot: {s}", .{@errorName(e)});
             return 5;
         };
-        if (cfg.notify != .never) {
-            var buf: [1200]u8 = undefined;
-            const body = std.fmt.bufPrint(&buf, "Saved {s}", .{saved_path.?}) catch "Screenshot saved";
-            actions.notify("zshot", body);
-        }
     }
 
     // Take the clipboard selection while the overlay still has focus.
@@ -648,6 +643,16 @@ fn runOverlay(a: std.mem.Allocator, cli: Cli) u8 {
     }
 
     overlay_mod.teardown(app);
+
+    // Notify only after the fullscreen overlay is unmapped; a popup appearing
+    // over the frozen session tears/fades against it and leaves artifacts.
+    if (saved_path) |p| {
+        if (cfg.notify != .never) {
+            var buf: [1200]u8 = undefined;
+            const body = std.fmt.bufPrint(&buf, "Saved {s}", .{p}) catch "Screenshot saved";
+            actions.notify("zshot", body);
+        }
+    }
 
     if (clip_state) |st| {
         if (cfg.notify == .always) {
