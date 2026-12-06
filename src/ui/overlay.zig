@@ -87,6 +87,7 @@ const Overlay = struct {
     sel_rect: selection.Rect = .{},
     dragging: bool = false,
     built: bool = false,
+    frame_cb: ?u32 = null,
 
     fn scaleX(self: *const Overlay) f64 {
         if (self.logical_w <= 0) return 1;
@@ -135,7 +136,6 @@ pub const App = struct {
     fatal: ?anyerror = null,
     started_ms: i64 = 0,
     pending_refresh: bool = false,
-    last_refresh_ms: i64 = 0,
 
     const solid_dim = 0;
     const solid_border = 1;
@@ -504,8 +504,45 @@ fn currentRect(app: *App) selection.Rect {
     );
 }
 
+fn requestFrame(app: *App, ov: *Overlay) void {
+    if (ov.frame_cb != null) return;
+    const id = app.client.conn.allocateId() catch return;
+    app.client.conn.register(id, &protocol.wl_callback.iface, null) catch return;
+    app.client.conn.request(ov.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.frame, &.{.{ .new_id = id }}) catch return;
+    ov.frame_cb = id;
+}
+
+fn markDirty(app: *App, ov: *Overlay) void {
+    app.pending_refresh = true;
+    if (ov.frame_cb == null) {
+        app.pending_refresh = false;
+        refresh(app);
+    }
+}
+
+fn onFrameDone(app: *App, id: u32, args: []const wire.Value) void {
+    _ = args;
+    var found: ?*Overlay = null;
+    for (app.overlays.items) |ov| {
+        if (ov.frame_cb == id) {
+            found = ov;
+            break;
+        }
+    }
+    const ov = found orelse return;
+    ov.frame_cb = null;
+    app.client.conn.destroyProxy(id);
+    if (app.pending_refresh and app.drag == ov and !app.cancelled) {
+        app.pending_refresh = false;
+        refresh(app);
+    }
+}
+
 fn refresh(app: *App) void {
     const ov = app.drag orelse return;
+    // Ask for the next presented frame before committing; the callback is the
+    // pacing signal, so a 60 Hz and a 75 Hz output each refresh at their rate.
+    if (ov.frame_cb == null) requestFrame(app, ov);
     const rect = currentRect(app);
     const old = app.prev_rect;
     ov.sel_rect = rect;
@@ -699,26 +736,13 @@ fn setCursor(app: *App) void {
     });
 }
 
-const REFRESH_INTERVAL_MS: i64 = 16;
-
 pub fn run(app: *App) !void {
     while (app.result == null and !app.cancelled) {
         if (app.fatal) |e| return e;
-        // While a refresh is due, wake up at display cadence so the latest
-        // pointer position is drawn even if no further events arrive.
-        const timeout: i32 = if (app.pending_refresh) @intCast(REFRESH_INTERVAL_MS) else 500;
-        _ = app.client.pump(timeout) catch |e| {
+        _ = app.client.pump(500) catch |e| {
             if (e == error.ConnClosed) return error.ConnClosed;
             return e;
         };
-        if (app.pending_refresh) {
-            const now = csys.nowMs();
-            if (now - app.last_refresh_ms >= REFRESH_INTERVAL_MS) {
-                app.pending_refresh = false;
-                app.last_refresh_ms = now;
-                refresh(app);
-            }
-        }
         for (app.overlays.items) |ov| {
             if (ov.output.removed) {
                 app.cancelled = true;
@@ -736,6 +760,10 @@ pub fn teardown(app: *App) void {
 
 fn teardownOverlay(app: *App, ov: *Overlay) void {
     if (ov.surface == 0 or !ov.built) return;
+    if (ov.frame_cb) |id| {
+        app.client.conn.destroyProxy(id);
+        ov.frame_cb = null;
+    }
     for ([_]*Child{ ov.dim, ov.sel, ov.borders[0], ov.borders[1], ov.borders[2], ov.borders[3], ov.cross[0], ov.cross[1], ov.badge }) |child| {
         app.req(child.subsurface, &protocol.wl_subsurface.iface, protocol.wl_subsurface.Request.destroy, &.{});
         app.req(child.viewport, &protocol.wp_viewport.iface, protocol.wp_viewport.Request.destroy, &.{});
@@ -780,6 +808,8 @@ fn userEvent(ctx: ?*anyopaque, proxy: wire.Proxy, opcode: u16, args: []const wir
         } else if (opcode == protocol.xdg_toplevel.Event.close) {
             app.cancelled = true;
         }
+    } else if (proxy.iface == &protocol.wl_callback.iface) {
+        onFrameDone(app, proxy.id, args);
     } else if (proxy.iface == &protocol.wl_seat.iface) {
         if (opcode == protocol.wl_seat.Event.capabilities) {
             // Capability changes (e.g. hotplugged mouse) are rare; re-run setup.
@@ -814,7 +844,7 @@ fn onPointer(app: *App, opcode: u16, args: []const wire.Value) void {
             const p = selection.clampPoint(nx, ny, ov.logical_w, ov.logical_h);
             app.pointer.x = p.x;
             app.pointer.y = p.y;
-            app.pending_refresh = true;
+            markDirty(app, ov);
         }
     } else if (opcode == protocol.wl_pointer.Event.button) {
         if (args.len >= 4) {
@@ -833,7 +863,7 @@ fn onPointer(app: *App, opcode: u16, args: []const wire.Value) void {
                 app.prev_ptr = .{ .x = app.pointer.x, .y = app.pointer.y };
                 app.pointer.down = true;
                 setCursor(app);
-                app.pending_refresh = true;
+                markDirty(app, ov);
             } else if (button == 272 and state == 0) {
                 if (app.drag != null) finishDrag(app);
             } else if (button == 273 and state == 1) {
