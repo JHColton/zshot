@@ -7,6 +7,7 @@
 const std = @import("std");
 const csys = @import("../csys.zig");
 const bus = @import("bus.zig");
+const log = @import("../log.zig");
 
 const BusError = extern struct {
     name: ?[*:0]const u8 = null,
@@ -138,8 +139,10 @@ pub const SdBus = struct {
         return self.doCapture(null, write_fd, opts);
     }
 
-    fn check(rc: c_int) bus.Error!void {
-        if (rc < 0) return bus.Error.CallFailed;
+    fn check(rc: c_int, comptime what: []const u8) bus.Error!void {
+        if (rc >= 0) return;
+        log.err("sd-bus: {s} failed (rc={d}, errno={d})", .{ what, rc, -rc });
+        return bus.Error.CallFailed;
     }
 
     fn doCapture(
@@ -148,15 +151,47 @@ pub const SdBus = struct {
         write_fd: csys.fd_t,
         opts: bus.Options,
     ) bus.Error!bus.Reply {
+        const member: [:0]const u8 = if (name != null) "CaptureScreen" else "CaptureActiveScreen";
+
+        // KWin's screenshot plugin registers its own bus name, but the object
+        // lives on KWin's connection, so org.kde.KWin also reaches it.
+        const destinations = [_][:0]const u8{ "org.kde.KWin.ScreenShot2", "org.kde.KWin" };
+        var last: bus.Error = bus.Error.CallFailed;
+        for (destinations, 0..) |destination, i| {
+            if (log.verbose) log.debug("ScreenShot2: {s} -> {s}", .{ destination, member });
+            const reply = self.callOnce(destination, member, name, write_fd, opts) catch |e| {
+                last = e;
+                const retry = e == bus.Error.CallFailed or e == bus.Error.UnexpectedReply;
+                if (retry and i + 1 < destinations.len) {
+                    log.warn("D-Bus call to {s} failed ({s}); retrying via {s}", .{
+                        destination, @errorName(e), destinations[i + 1],
+                    });
+                    continue;
+                }
+                return e;
+            };
+            return reply;
+        }
+        return last;
+    }
+
+    fn callOnce(
+        self: *SdBus,
+        destination: [:0]const u8,
+        member: [:0]const u8,
+        name: ?[]const u8,
+        write_fd: csys.fd_t,
+        opts: bus.Options,
+    ) bus.Error!bus.Reply {
         var message: ?*anyopaque = null;
         try check(self.new_method_call(
             self.connection,
             &message,
-            "org.kde.KWin.ScreenShot2",
+            destination,
             "/org/kde/KWin/ScreenShot2",
             "org.kde.KWin.ScreenShot2",
-            if (name != null) "CaptureScreen" else "CaptureActiveScreen",
-        ));
+            member,
+        ), "new_method_call");
         defer _ = self.message_unref(message);
         const m = message.?;
 
@@ -165,30 +200,41 @@ pub const SdBus = struct {
             var buf: [128:0]u8 = undefined;
             @memcpy(buf[0..screen_name.len], screen_name);
             buf[screen_name.len] = 0;
-            var p: [*:0]const u8 = @ptrCast(&buf);
-            try check(self.append_basic(m, 's', @ptrCast(&p)));
+            const p: [*:0]const u8 = @ptrCast(&buf);
+            // For 's', sd-bus expects the char* itself (not a pointer to it).
+            try check(self.append_basic(m, 's', @ptrCast(p)), "append screen name");
         }
 
         // a{sv} options
-        try check(self.open_container(m, 'a', "{sv}"));
+        try check(self.open_container(m, 'a', "{sv}"), "open options array");
         try self.appendBoolOption(m, "native-resolution", opts.native_resolution);
         try self.appendBoolOption(m, "include-cursor", opts.include_cursor);
-        try check(self.close_container(m));
+        try check(self.close_container(m), "close options array");
 
-        // h: pipe write end
+        // h: pipe write end (out-of-band via SCM_RIGHTS)
         var fd: c_int = write_fd;
-        try check(self.append_basic(m, 'h', @ptrCast(&fd)));
+        try check(self.append_basic(m, 'h', @ptrCast(&fd)), "append pipe fd");
 
         var err: BusError = .{};
         var reply: ?*anyopaque = null;
         const rc = self.call(self.connection, m, 5_000_000, &err, &reply);
         defer self.error_free(&err);
-        if (rc < 0) return mapError(&err);
+        if (rc < 0) {
+            const err_name = if (err.name) |n| std.mem.span(n) else "(no name)";
+            const err_msg = if (err.message) |n| std.mem.span(n) else "(no message)";
+            log.err("ScreenShot2 {s} call failed: rc={d} errno={d} name={s} message={s}", .{
+                member, rc, -rc, err_name, err_msg,
+            });
+            return mapError(&err);
+        }
         defer _ = self.message_unref(reply);
 
         var result: bus.Reply = .{};
         try self.parseReply(reply.?, &result);
         if (result.width == 0 or result.height == 0 or result.stride == 0) {
+            log.err("ScreenShot2 returned empty metadata (width={d} height={d} stride={d})", .{
+                result.width, result.height, result.stride,
+            });
             return bus.Error.UnexpectedReply;
         }
         if (result.scale <= 0) result.scale = 1.0;
@@ -196,18 +242,19 @@ pub const SdBus = struct {
     }
 
     fn appendBoolOption(self: *SdBus, m: *anyopaque, comptime key: [:0]const u8, value: bool) !void {
-        var k: [*:0]const u8 = key;
+        const k: [*:0]const u8 = key;
         var v: c_int = if (value) 1 else 0;
-        try check(self.open_container(m, 'e', "sv"));
-        try check(self.append_basic(m, 's', @ptrCast(&k)));
-        try check(self.open_container(m, 'v', "b"));
-        try check(self.append_basic(m, 'b', @ptrCast(&v)));
-        try check(self.close_container(m)); // variant
-        try check(self.close_container(m)); // dict entry
+        try check(self.open_container(m, 'e', "sv"), "open dict entry");
+        // For 's', sd-bus expects the char* itself (not a pointer to it).
+        try check(self.append_basic(m, 's', @ptrCast(k)), "append option key");
+        try check(self.open_container(m, 'v', "b"), "open variant");
+        try check(self.append_basic(m, 'b', @ptrCast(&v)), "append option bool");
+        try check(self.close_container(m), "close variant");
+        try check(self.close_container(m), "close dict entry");
     }
 
     fn parseReply(self: *SdBus, m: *anyopaque, out: *bus.Reply) bus.Error!void {
-        try check(self.enter_container(m, 'a', "{sv}"));
+        try check(self.enter_container(m, 'a', "{sv}"), "enter reply array");
         defer _ = self.exit_container(m);
 
         while (true) {
@@ -215,37 +262,37 @@ pub const SdBus = struct {
             if (at_end < 0) return bus.Error.UnexpectedReply;
             if (at_end > 0) break;
 
-            try check(self.enter_container(m, 'e', "sv"));
+            try check(self.enter_container(m, 'e', "sv"), "enter reply dict entry");
             var key: ?[*:0]const u8 = null;
-            try check(self.read_basic(m, 's', @ptrCast(&key)));
+            try check(self.read_basic(m, 's', @ptrCast(&key)), "read reply key");
             const key_name = if (key) |k| std.mem.span(k) else "";
 
             var t: c_char = 0;
             var contents: ?[*:0]const u8 = null;
             const peek = self.peek_type(m, &t, &contents);
             if (peek <= 0) return bus.Error.UnexpectedReply;
-            try check(self.enter_container(m, 'v', contents));
+            try check(self.enter_container(m, 'v', contents), "enter reply variant");
 
             if (t == 'u') {
                 var v: u32 = 0;
-                try check(self.read_basic(m, 'u', @ptrCast(&v)));
+                try check(self.read_basic(m, 'u', @ptrCast(&v)), "read reply uint");
                 if (std.mem.eql(u8, key_name, "width")) out.width = v;
                 if (std.mem.eql(u8, key_name, "height")) out.height = v;
                 if (std.mem.eql(u8, key_name, "stride")) out.stride = v;
                 if (std.mem.eql(u8, key_name, "format")) out.format = v;
             } else if (t == 'd') {
                 var v: f64 = 0;
-                try check(self.read_basic(m, 'd', @ptrCast(&v)));
+                try check(self.read_basic(m, 'd', @ptrCast(&v)), "read reply double");
                 if (std.mem.eql(u8, key_name, "scale")) out.scale = v;
             } else if (t == 's') {
                 var v: ?[*:0]const u8 = null;
-                try check(self.read_basic(m, 's', @ptrCast(&v)));
+                try check(self.read_basic(m, 's', @ptrCast(&v)), "read reply string");
                 if (std.mem.eql(u8, key_name, "screen")) {
                     if (v) |s| out.setScreen(std.mem.span(s));
                 }
             } else if (t == 'b') {
                 var v: c_int = 0;
-                try check(self.read_basic(m, 'b', @ptrCast(&v)));
+                try check(self.read_basic(m, 'b', @ptrCast(&v)), "read reply bool");
             } else {
                 // Unknown value type; the container machinery still needs to
                 // consume it, which exit_container does.
