@@ -1,0 +1,851 @@
+//! Frozen drag-to-capture overlay for KDE Wayland.
+//!
+//! One fullscreen xdg_toplevel is mapped per output, showing the captured
+//! frame. The parent surface carries the frozen image; child subsurfaces draw
+//! the dim layer, the undimmed selection (a wp_viewport crop of the same
+//! buffer), borders, crosshair and size badge. Moving the selection only
+//! changes viewport rectangles and subsurface positions, never pixel data.
+
+const std = @import("std");
+const csys = @import("../csys.zig");
+const log = @import("../log.zig");
+const wire = @import("../wl/wire.zig");
+const protocol = @import("protocol");
+const wlclient = @import("../wl/client.zig");
+const shm = @import("../wl/shm.zig");
+const screenshooter = @import("../kwin/screenshooter.zig");
+const bus = @import("../kwin/bus.zig");
+pub const selection = @import("selection.zig");
+const badge_mod = @import("badge.zig");
+
+pub const Config = struct {
+    dim: bool = true,
+    dim_opacity: f32 = 0.45,
+    border_width: i32 = 2,
+    crosshair: bool = true,
+    show_size: bool = true,
+    include_cursor: bool = false,
+    min_size: i32 = 2,
+    demo: bool = false,
+};
+
+pub const Result = struct {
+    output: *wlclient.Output,
+    frame: *screenshooter.Frame,
+    rect: selection.Rect, // logical surface coordinates
+    mods: u32,
+    serial: u32,
+};
+
+pub const Error = error{
+    NoOutputs,
+    ConfigureTimeout,
+    OutOfMemory,
+    CaptureFailed,
+    PoolFailed,
+};
+
+const Point = struct { x: i32 = 0, y: i32 = 0 };
+
+const Child = struct {
+    surface: u32,
+    subsurface: u32,
+    viewport: u32,
+    attached: ?u32 = null,
+};
+
+const Overlay = struct {
+    app: *App,
+    output: *wlclient.Output,
+    frame: *screenshooter.Frame,
+
+    surface: u32 = 0,
+    xdg_surface: u32 = 0,
+    toplevel: u32 = 0,
+    viewport: u32 = 0,
+
+    configured_surface: bool = false,
+    configured_toplevel: bool = false,
+    acked: bool = false,
+    config_serial: u32 = 0,
+    pending_w: i32 = 0,
+    pending_h: i32 = 0,
+    logical_w: i32 = 0,
+    logical_h: i32 = 0,
+
+    pool: *shm.Pool = undefined,
+    frame_buffer: u32 = 0,
+    sel_buffer: u32 = 0,
+
+    dim: *Child = undefined,
+    sel: *Child = undefined,
+    borders: [4]*Child = undefined,
+    cross: [2]*Child = undefined,
+    badge: *Child = undefined,
+    badge_obj: *badge_mod.Badge = undefined,
+
+    sel_rect: selection.Rect = .{},
+    dragging: bool = false,
+    built: bool = false,
+
+    fn scaleX(self: *const Overlay) f64 {
+        if (self.logical_w <= 0) return 1;
+        return @as(f64, @floatFromInt(self.frame.width)) / @as(f64, @floatFromInt(self.logical_w));
+    }
+
+    fn scaleY(self: *const Overlay) f64 {
+        if (self.logical_h <= 0) return 1;
+        return @as(f64, @floatFromInt(self.frame.height)) / @as(f64, @floatFromInt(self.logical_h));
+    }
+};
+
+const Pointer = struct {
+    surface: ?u32 = null,
+    x: i32 = 0,
+    y: i32 = 0,
+    serial: u32 = 0,
+    down: bool = false,
+};
+
+const Keyboard = struct {
+    focus: ?u32 = null,
+    mods: u32 = 0,
+    serial: u32 = 0,
+};
+
+pub const App = struct {
+    a: std.mem.Allocator,
+    client: *wlclient.Client,
+    cfg: Config,
+    overlays: std.ArrayList(*Overlay) = .empty,
+    frames: std.ArrayList(*screenshooter.Frame) = .empty,
+    solid: *shm.SolidPool = undefined,
+
+    pointer: Pointer = .{},
+    keyboard: Keyboard = .{},
+    drag: ?*Overlay = null,
+    drag_start: Point = .{},
+    prev_rect: selection.Rect = .{},
+    prev_ptr: Point = .{},
+    cursor_device: ?u32 = null,
+
+    result: ?Result = null,
+    last_serial: u32 = 0,
+    cancelled: bool = false,
+    fatal: ?anyerror = null,
+    started_ms: i64 = 0,
+
+    const solid_dim = 0;
+    const solid_border = 1;
+    const solid_cross = 2;
+
+    pub fn deinit(self: *App) void {
+        self.client.setUserHook(null, null);
+        for (self.overlays.items) |ov| {
+            teardownOverlay(self, ov);
+            if (ov.built) {
+                ov.badge_obj.deinit();
+                ov.pool.deinit();
+            }
+        }
+        self.overlays.deinit(self.a);
+        for (self.frames.items) |f| {
+            f.deinit();
+            self.a.destroy(f);
+        }
+        self.frames.deinit(self.a);
+        self.solid.deinit();
+        self.a.destroy(self.solid);
+    }
+
+    fn req(self: *App, id: u32, iface: *const protocol.Interface, opcode: u16, args: []const wire.Value) void {
+        self.client.conn.request(id, iface, opcode, args) catch |e| {
+            if (self.fatal == null) self.fatal = e;
+        };
+    }
+
+    fn flush(self: *App) void {
+        self.client.conn.flush() catch |e| {
+            if (self.fatal == null) self.fatal = e;
+        };
+    }
+};
+
+pub fn start(
+    a: std.mem.Allocator,
+    client: *wlclient.Client,
+    backend: ?bus.Backend,
+    cfg: Config,
+) !*App {
+    const app = try a.create(App);
+    app.* = .{
+        .a = a,
+        .client = client,
+        .cfg = cfg,
+        .started_ms = csys.nowMs(),
+    };
+    client.setUserHook(app, userEvent);
+    app.cursor_device = client.cursor_shape_device_id;
+    // Seat capabilities may have arrived during discovery; make sure the
+    // pointer/keyboard (and cursor-shape device) exist before we need input.
+    client.refreshSeat() catch {};
+    app.cursor_device = client.cursor_shape_device_id;
+
+    const dim_alpha: u8 = if (cfg.dim)
+        @intFromFloat(std.math.clamp(cfg.dim_opacity, 0.0, 1.0) * 255.0)
+    else
+        0;
+    app.solid = try shm.createSolidPool(a, client, .{
+        .{ .b = 0, .g = 0, .r = 0, .a = dim_alpha },
+        .{ .b = 255, .g = 255, .r = 255, .a = 255 },
+        .{ .b = 160, .g = 160, .r = 160, .a = 160 },
+        .{ .b = 0, .g = 0, .r = 0, .a = 0 },
+    });
+
+    // Freeze first: capture every output before any overlay exists.
+    for (client.outputs.items) |o| {
+        if (o.removed or o.name().len == 0 or o.logical_w <= 0 or o.logical_h <= 0) continue;
+        var frame: screenshooter.Frame = undefined;
+        if (cfg.demo) {
+            frame = try synthFrame(a, o);
+        } else {
+            if (log.verbose) log.debug("capturing {s} ({d}x{d})", .{ o.name(), o.logical_w, o.logical_h });
+            const be = backend orelse return Error.NoOutputs;
+            frame = screenshooter.captureScreen(a, be, o.name(), .{
+                .native_resolution = true,
+                .include_cursor = cfg.include_cursor,
+            }) catch |e| {
+                log.err("failed to capture {s}: {s}", .{ o.name(), @errorName(e) });
+                return e;
+            };
+        }
+        const fptr = try a.create(screenshooter.Frame);
+        fptr.* = frame;
+        try app.frames.append(a, fptr);
+        try createWindow(app, o, fptr);
+    }
+    if (app.overlays.items.len == 0) return Error.NoOutputs;
+
+    // Wait for configure events, then build the chrome and map the windows.
+    const deadline = csys.nowMs() + 3000;
+    while (true) {
+        var all = true;
+        for (app.overlays.items) |ov| {
+            if (!ov.configured_surface or !ov.configured_toplevel) all = false;
+        }
+        if (all) break;
+        if (csys.nowMs() > deadline) return Error.ConfigureTimeout;
+        _ = client.pump(100) catch |e| return e;
+        if (app.fatal) |e| return e;
+    }
+
+    for (app.overlays.items) |ov| try buildChrome(app, ov);
+    app.flush();
+    return app;
+}
+
+/// Synthetic frame for `--demo` (no D-Bus/capture required).
+fn synthFrame(a: std.mem.Allocator, o: *wlclient.Output) !screenshooter.Frame {
+    const w: u32 = @intCast(@max(o.logical_w, 1));
+    const h: u32 = @intCast(@max(o.logical_h, 1));
+    const stride: u32 = w * 4;
+    const pixels = try a.alloc(u8, @as(usize, stride) * h);
+    errdefer a.free(pixels);
+    var y: u32 = 0;
+    while (y < h) : (y += 1) {
+        const off = @as(usize, y) * stride;
+        var x: u32 = 0;
+        while (x < w) : (x += 1) {
+            const r: u8 = @intCast(@min(255, (x * 255) / @max(w, 1)));
+            const g: u8 = @intCast(@min(255, (y * 255) / @max(h, 1)));
+            const checker: u8 = if (((x / 64) + (y / 64)) % 2 == 0) 40 else 0;
+            const b: u8 = @intCast(@min(255, 80 + checker));
+            const p = off + @as(usize, x) * 4;
+            pixels[p + 0] = b;
+            pixels[p + 1] = g;
+            pixels[p + 2] = r;
+            pixels[p + 3] = 255;
+        }
+    }
+    return .{
+        .a = a,
+        .width = w,
+        .height = h,
+        .stride = stride,
+        .format = 6,
+        .scale = 1.0,
+        .screen = try a.dupe(u8, o.name()),
+        .pixels = pixels,
+    };
+}
+
+fn createWindow(app: *App, output: *wlclient.Output, frame: *screenshooter.Frame) !void {
+    const c = app.client;
+    const ov = try app.a.create(Overlay);
+    ov.* = .{ .app = app, .output = output, .frame = frame };
+
+    ov.surface = try c.conn.allocateId();
+    try c.conn.register(ov.surface, &protocol.wl_surface.iface, @ptrCast(ov));
+    try c.conn.request(c.compositor_id, &protocol.wl_compositor.iface, protocol.wl_compositor.Request.create_surface, &.{.{ .new_id = ov.surface }});
+
+    ov.xdg_surface = try c.conn.allocateId();
+    try c.conn.register(ov.xdg_surface, &protocol.xdg_surface.iface, @ptrCast(ov));
+    try c.conn.request(c.wm_base_id, &protocol.xdg_wm_base.iface, protocol.xdg_wm_base.Request.get_xdg_surface, &.{
+        .{ .new_id = ov.xdg_surface },
+        .{ .object = ov.surface },
+    });
+
+    ov.toplevel = try c.conn.allocateId();
+    try c.conn.register(ov.toplevel, &protocol.xdg_toplevel.iface, @ptrCast(ov));
+    try c.conn.request(ov.xdg_surface, &protocol.xdg_surface.iface, protocol.xdg_surface.Request.get_toplevel, &.{.{ .new_id = ov.toplevel }});
+
+    try c.conn.request(ov.toplevel, &protocol.xdg_toplevel.iface, protocol.xdg_toplevel.Request.set_title, &.{.{ .string = "zshot" }});
+    try c.conn.request(ov.toplevel, &protocol.xdg_toplevel.iface, protocol.xdg_toplevel.Request.set_app_id, &.{.{ .string = "zshot" }});
+    try c.conn.request(ov.toplevel, &protocol.xdg_toplevel.iface, protocol.xdg_toplevel.Request.set_fullscreen, &.{.{ .object = output.id }});
+    try c.conn.request(ov.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.commit, &.{});
+
+    try app.overlays.append(app.a, ov);
+}
+
+fn buildChrome(app: *App, ov: *Overlay) !void {
+    if (ov.built) return;
+    const c = app.client;
+
+    ov.logical_w = if (ov.pending_w > 0) ov.pending_w else ov.output.logical_w;
+    ov.logical_h = if (ov.pending_h > 0) ov.pending_h else ov.output.logical_h;
+    if (ov.logical_w <= 0 or ov.logical_h <= 0) return Error.ConfigureTimeout;
+
+    // Parent viewport shows the frozen frame at the full logical size.
+    ov.viewport = try createViewport(app, ov.surface);
+    app.req(ov.viewport, &protocol.wp_viewport.iface, protocol.wp_viewport.Request.set_source, &.{
+        .{ .int = 0 },
+        .{ .int = 0 },
+        .{ .int = @intCast(ov.frame.width) },
+        .{ .int = @intCast(ov.frame.height) },
+    });
+    app.req(ov.viewport, &protocol.wp_viewport.iface, protocol.wp_viewport.Request.set_destination, &.{
+        .{ .int = ov.logical_w },
+        .{ .int = ov.logical_h },
+    });
+
+    const stride: u32 = ov.frame.stride;
+    const size: usize = @as(usize, stride) * ov.frame.height;
+    ov.pool = try shm.createPool(app.a, c, size);
+    var row: u32 = 0;
+    while (row < ov.frame.height) : (row += 1) {
+        const off = @as(usize, row) * stride;
+        @memcpy(ov.pool.map[off .. off + stride], ov.frame.pixels[off .. off + stride]);
+    }
+    ov.frame_buffer = try shm.createBuffer(app.a, c, ov.pool.id, 0, ov.frame.width, ov.frame.height, stride, 0);
+    ov.sel_buffer = try shm.createBuffer(app.a, c, ov.pool.id, 0, ov.frame.width, ov.frame.height, stride, 0);
+
+    // The pixels now live in the shm mapping; avoid keeping a second copy.
+    app.a.free(ov.frame.pixels);
+    ov.frame.pixels = ov.pool.map;
+    ov.frame.pixels_owned = false;
+
+    app.req(ov.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.set_buffer_scale, &.{.{ .int = 1 }});
+    app.req(ov.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.attach, &.{
+        .{ .object = ov.frame_buffer },
+        .{ .int = 0 },
+        .{ .int = 0 },
+    });
+    app.req(ov.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.damage, &.{
+        .{ .int = 0 },
+        .{ .int = 0 },
+        .{ .int = ov.logical_w },
+        .{ .int = ov.logical_h },
+    });
+
+    var prev: u32 = ov.surface;
+    ov.dim = try addChild(app, ov, prev, app.solid.buffer(App.solid_dim));
+    app.req(ov.dim.viewport, &protocol.wp_viewport.iface, protocol.wp_viewport.Request.set_destination, &.{
+        .{ .int = ov.logical_w },
+        .{ .int = ov.logical_h },
+    });
+    app.req(ov.dim.subsurface, &protocol.wl_subsurface.iface, protocol.wl_subsurface.Request.set_position, &.{
+        .{ .int = 0 },
+        .{ .int = 0 },
+    });
+    prev = ov.dim.surface;
+
+    ov.sel = try addChild(app, ov, prev, null);
+    prev = ov.sel.surface;
+
+    for (0..ov.borders.len) |i| {
+        ov.borders[i] = try addChild(app, ov, prev, null);
+        prev = ov.borders[i].surface;
+    }
+    for (0..ov.cross.len) |i| {
+        ov.cross[i] = try addChild(app, ov, prev, null);
+        prev = ov.cross[i].surface;
+    }
+    ov.badge = try addChild(app, ov, prev, null);
+    ov.badge_obj = try badge_mod.Badge.init(app.a, c);
+    app.req(ov.badge.viewport, &protocol.wp_viewport.iface, protocol.wp_viewport.Request.set_source, &.{
+        .{ .int = 0 },
+        .{ .int = 0 },
+        .{ .int = 1 },
+        .{ .int = 1 },
+    });
+    app.req(ov.badge.viewport, &protocol.wp_viewport.iface, protocol.wp_viewport.Request.set_destination, &.{
+        .{ .int = 1 },
+        .{ .int = 1 },
+    });
+
+    app.req(ov.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.commit, &.{});
+    ov.built = true;
+    app.flush();
+}
+
+fn createViewport(app: *App, surface: u32) !u32 {
+    const id = try app.client.conn.allocateId();
+    try app.client.conn.register(id, &protocol.wp_viewport.iface, null);
+    try app.client.conn.request(app.client.viewporter_id, &protocol.wp_viewporter.iface, protocol.wp_viewporter.Request.get_viewport, &.{
+        .{ .new_id = id },
+        .{ .object = surface },
+    });
+    return id;
+}
+
+fn addChild(app: *App, ov: *Overlay, above: u32, buffer: ?u32) !*Child {
+    const c = app.client;
+    const child = try app.a.create(Child);
+    child.* = .{ .surface = 0, .subsurface = 0, .viewport = 0 };
+
+    child.surface = try c.conn.allocateId();
+    try c.conn.register(child.surface, &protocol.wl_surface.iface, @ptrCast(ov));
+    try c.conn.request(c.compositor_id, &protocol.wl_compositor.iface, protocol.wl_compositor.Request.create_surface, &.{.{ .new_id = child.surface }});
+
+    child.subsurface = try c.conn.allocateId();
+    try c.conn.register(child.subsurface, &protocol.wl_subsurface.iface, null);
+    try c.conn.request(c.subcompositor_id, &protocol.wl_subcompositor.iface, protocol.wl_subcompositor.Request.get_subsurface, &.{
+        .{ .new_id = child.subsurface },
+        .{ .object = child.surface },
+        .{ .object = ov.surface },
+    });
+
+    child.viewport = try createViewport(app, child.surface);
+
+    // Children must never receive input; the parent handles it.
+    const region = try c.conn.allocateId();
+    try c.conn.register(region, &protocol.wl_region.iface, null);
+    try c.conn.request(c.compositor_id, &protocol.wl_compositor.iface, protocol.wl_compositor.Request.create_region, &.{.{ .new_id = region }});
+    try c.conn.request(child.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.set_input_region, &.{.{ .object = region }});
+    try c.conn.request(region, &protocol.wl_region.iface, protocol.wl_region.Request.destroy, &.{});
+
+    try c.conn.request(child.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.set_buffer_scale, &.{.{ .int = 1 }});
+    if (buffer) |b| {
+        try c.conn.request(child.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.attach, &.{
+            .{ .object = b },
+            .{ .int = 0 },
+            .{ .int = 0 },
+        });
+        child.attached = b;
+    }
+
+    try c.conn.request(child.subsurface, &protocol.wl_subsurface.iface, protocol.wl_subsurface.Request.place_above, &.{.{ .object = above }});
+    return child;
+}
+
+fn setAttached(app: *App, child: *Child, buffer: ?u32) void {
+    if (child.attached == buffer) return;
+    app.req(child.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.attach, &.{
+        .{ .object = buffer },
+        .{ .int = 0 },
+        .{ .int = 0 },
+    });
+    child.attached = buffer;
+}
+
+fn setViewport(app: *App, child: *Child, src: ?selection.Rect, dst_w: i32, dst_h: i32) void {
+    if (src) |s| {
+        app.req(child.viewport, &protocol.wp_viewport.iface, protocol.wp_viewport.Request.set_source, &.{
+            .{ .int = s.x },
+            .{ .int = s.y },
+            .{ .int = s.w },
+            .{ .int = s.h },
+        });
+    }
+    app.req(child.viewport, &protocol.wp_viewport.iface, protocol.wp_viewport.Request.set_destination, &.{
+        .{ .int = dst_w },
+        .{ .int = dst_h },
+    });
+}
+
+fn currentRect(app: *App) selection.Rect {
+    const ov = app.drag orelse return .{};
+    if ((app.keyboard.mods & 1) != 0) {
+        return selection.clampRect(
+            selection.squareFrom(app.drag_start.x, app.drag_start.y, app.pointer.x, app.pointer.y),
+            ov.logical_w,
+            ov.logical_h,
+        );
+    }
+    return selection.clampRect(
+        selection.normalize(app.drag_start.x, app.drag_start.y, app.pointer.x, app.pointer.y),
+        ov.logical_w,
+        ov.logical_h,
+    );
+}
+
+fn refresh(app: *App) void {
+    const ov = app.drag orelse return;
+    const rect = currentRect(app);
+    const old = app.prev_rect;
+    ov.sel_rect = rect;
+
+    if (rect.isEmpty()) {
+        hideSelection(app, ov);
+    } else {
+        showSelection(app, ov, rect);
+    }
+
+    damageState(app, ov, old, rect, app.prev_ptr, .{ .x = app.pointer.x, .y = app.pointer.y });
+    app.req(ov.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.commit, &.{});
+    app.flush();
+    app.prev_rect = rect;
+    app.prev_ptr = .{ .x = app.pointer.x, .y = app.pointer.y };
+}
+
+fn hideSelection(app: *App, ov: *Overlay) void {
+    setAttached(app, ov.sel, null);
+    for (ov.borders) |b| setAttached(app, b, null);
+    for (ov.cross) |x| setAttached(app, x, null);
+    setAttached(app, ov.badge, null);
+}
+
+fn showSelection(app: *App, ov: *Overlay, rect: selection.Rect) void {
+    const pr = selection.mapToPixels(rect, ov.logical_w, ov.logical_h, ov.frame.width, ov.frame.height) orelse return;
+    const src = selection.Rect{
+        .x = @intCast(pr.x),
+        .y = @intCast(pr.y),
+        .w = @intCast(pr.w),
+        .h = @intCast(pr.h),
+    };
+
+    setAttached(app, ov.sel, ov.sel_buffer);
+    setViewport(app, ov.sel, src, rect.w, rect.h);
+    app.req(ov.sel.subsurface, &protocol.wl_subsurface.iface, protocol.wl_subsurface.Request.set_position, &.{
+        .{ .int = rect.x },
+        .{ .int = rect.y },
+    });
+
+    const bw = @max(app.cfg.border_width, 1);
+    const strips = [4]selection.Rect{
+        .{ .x = rect.x - bw, .y = rect.y - bw, .w = rect.w + 2 * bw, .h = bw }, // top
+        .{ .x = rect.x - bw, .y = rect.y + rect.h, .w = rect.w + 2 * bw, .h = bw }, // bottom
+        .{ .x = rect.x - bw, .y = rect.y, .w = bw, .h = rect.h }, // left
+        .{ .x = rect.x + rect.w, .y = rect.y, .w = bw, .h = rect.h }, // right
+    };
+    for (ov.borders, 0..) |b, i| {
+        const s = strips[i];
+        setAttached(app, b, app.solid.buffer(App.solid_border));
+        setViewport(app, b, null, s.w, s.h);
+        app.req(b.subsurface, &protocol.wl_subsurface.iface, protocol.wl_subsurface.Request.set_position, &.{
+            .{ .int = s.x },
+            .{ .int = s.y },
+        });
+    }
+
+    if (app.cfg.crosshair) {
+        const vert = selection.Rect{ .x = app.pointer.x - @divTrunc(bw, 2), .y = 0, .w = bw, .h = ov.logical_h };
+        const horiz = selection.Rect{ .x = 0, .y = app.pointer.y - @divTrunc(bw, 2), .w = ov.logical_w, .h = bw };
+        setAttached(app, ov.cross[0], app.solid.buffer(App.solid_cross));
+        setViewport(app, ov.cross[0], null, vert.w, vert.h);
+        app.req(ov.cross[0].subsurface, &protocol.wl_subsurface.iface, protocol.wl_subsurface.Request.set_position, &.{
+            .{ .int = vert.x },
+            .{ .int = vert.y },
+        });
+        setAttached(app, ov.cross[1], app.solid.buffer(App.solid_cross));
+        setViewport(app, ov.cross[1], null, horiz.w, horiz.h);
+        app.req(ov.cross[1].subsurface, &protocol.wl_subsurface.iface, protocol.wl_subsurface.Request.set_position, &.{
+            .{ .int = horiz.x },
+            .{ .int = horiz.y },
+        });
+    }
+
+    if (app.cfg.show_size) {
+        var buf: [64]u8 = undefined;
+        const text = std.fmt.bufPrint(&buf, "{d} x {d}", .{ pr.w, pr.h }) catch return;
+        const ratio = ov.scaleX();
+        const s: i32 = @max(1, @as(i32, @intFromFloat(@ceil(ratio))));
+        const used = ov.badge_obj.render(text, s);
+        if (used.w == 0 or used.h == 0) return;
+        setAttached(app, ov.badge, ov.badge_obj.buffer);
+        app.req(ov.badge.viewport, &protocol.wp_viewport.iface, protocol.wp_viewport.Request.set_source, &.{
+            .{ .int = 0 },
+            .{ .int = 0 },
+            .{ .int = @intCast(used.w) },
+            .{ .int = @intCast(used.h) },
+        });
+        var dw: i32 = @intCast(used.w / @as(u32, @intCast(s)));
+        var dh: i32 = @intCast(used.h / @as(u32, @intCast(s)));
+        dw = @max(dw, 1);
+        dh = @max(dh, 1);
+        app.req(ov.badge.viewport, &protocol.wp_viewport.iface, protocol.wp_viewport.Request.set_destination, &.{
+            .{ .int = dw },
+            .{ .int = dh },
+        });
+        var bx: i32 = rect.x + 8;
+        var by: i32 = rect.y + 8;
+        if (bx + dw > ov.logical_w) bx = @max(0, ov.logical_w - dw - 8);
+        if (by + dh > ov.logical_h) by = @max(0, rect.y - dh - 8);
+        app.req(ov.badge.subsurface, &protocol.wl_subsurface.iface, protocol.wl_subsurface.Request.set_position, &.{
+            .{ .int = bx },
+            .{ .int = by },
+        });
+    }
+}
+
+fn damageRect(app: *App, ov: *Overlay, r: selection.Rect) void {
+    if (r.isEmpty()) return;
+    app.req(ov.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.damage, &.{
+        .{ .int = r.x },
+        .{ .int = r.y },
+        .{ .int = r.w },
+        .{ .int = r.h },
+    });
+}
+
+fn damageState(
+    app: *App,
+    ov: *Overlay,
+    old: selection.Rect,
+    new: selection.Rect,
+    old_ptr: Point,
+    new_ptr: Point,
+) void {
+    const bw = @max(app.cfg.border_width, 1) + 2;
+    const exp = struct {
+        fn e(r: selection.Rect, b: i32) selection.Rect {
+            if (r.isEmpty()) return .{};
+            return .{ .x = r.x - b, .y = r.y - b, .w = r.w + 2 * b, .h = r.h + 2 * b };
+        }
+    }.e;
+    damageRect(app, ov, exp(old, bw));
+    damageRect(app, ov, exp(new, bw));
+    if (app.cfg.crosshair) {
+        const w = @max(app.cfg.border_width, 1);
+        damageRect(app, ov, .{ .x = old_ptr.x - w, .y = 0, .w = 2 * w, .h = ov.logical_h });
+        damageRect(app, ov, .{ .x = new_ptr.x - w, .y = 0, .w = 2 * w, .h = ov.logical_h });
+        damageRect(app, ov, .{ .x = 0, .y = old_ptr.y - w, .w = ov.logical_w, .h = 2 * w });
+        damageRect(app, ov, .{ .x = 0, .y = new_ptr.y - w, .w = ov.logical_w, .h = 2 * w });
+    }
+}
+
+fn findBySurface(app: *App, surface: u32) ?*Overlay {
+    for (app.overlays.items) |ov| {
+        if (ov.surface == surface) return ov;
+    }
+    return null;
+}
+
+fn overlayByXdgSurface(app: *App, id: u32) ?*Overlay {
+    for (app.overlays.items) |ov| {
+        if (ov.xdg_surface == id) return ov;
+    }
+    return null;
+}
+
+fn overlayByToplevel(app: *App, id: u32) ?*Overlay {
+    for (app.overlays.items) |ov| {
+        if (ov.toplevel == id) return ov;
+    }
+    return null;
+}
+
+fn fixedToInt(v: i32) i32 {
+    return @intFromFloat(@round(@as(f64, @floatFromInt(v)) / 256.0));
+}
+
+fn setCursor(app: *App) void {
+    const dev = app.cursor_device orelse return;
+    app.req(dev, &protocol.wp_cursor_shape_device_v1.iface, protocol.wp_cursor_shape_device_v1.Request.set_shape, &.{
+        .{ .uint = app.pointer.serial },
+        .{ .uint = protocol.wp_cursor_shape_device_v1.Enum.shape.crosshair },
+    });
+}
+
+pub fn run(app: *App) !void {
+    while (app.result == null and !app.cancelled) {
+        if (app.fatal) |e| return e;
+        _ = app.client.pump(500) catch |e| {
+            if (e == error.ConnClosed) return error.ConnClosed;
+            return e;
+        };
+        for (app.overlays.items) |ov| {
+            if (ov.output.removed) {
+                app.cancelled = true;
+                break;
+            }
+        }
+    }
+    if (app.fatal) |e| return e;
+}
+
+pub fn teardown(app: *App) void {
+    for (app.overlays.items) |ov| teardownOverlay(app, ov);
+    app.flush();
+}
+
+fn teardownOverlay(app: *App, ov: *Overlay) void {
+    if (ov.surface == 0 or !ov.built) return;
+    for ([_]*Child{ ov.dim, ov.sel, ov.borders[0], ov.borders[1], ov.borders[2], ov.borders[3], ov.cross[0], ov.cross[1], ov.badge }) |child| {
+        app.req(child.subsurface, &protocol.wl_subsurface.iface, protocol.wl_subsurface.Request.destroy, &.{});
+        app.req(child.viewport, &protocol.wp_viewport.iface, protocol.wp_viewport.Request.destroy, &.{});
+        app.req(child.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.destroy, &.{});
+    }
+    app.req(ov.toplevel, &protocol.xdg_toplevel.iface, protocol.xdg_toplevel.Request.destroy, &.{});
+    app.req(ov.xdg_surface, &protocol.xdg_surface.iface, protocol.xdg_surface.Request.destroy, &.{});
+    app.req(ov.viewport, &protocol.wp_viewport.iface, protocol.wp_viewport.Request.destroy, &.{});
+    app.req(ov.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.destroy, &.{});
+    ov.built = false;
+}
+
+fn userEvent(ctx: ?*anyopaque, proxy: wire.Proxy, opcode: u16, args: []const wire.Value) void {
+    const app: *App = @ptrCast(@alignCast(ctx.?));
+    if (proxy.iface == &protocol.wl_pointer.iface) {
+        onPointer(app, opcode, args);
+    } else if (proxy.iface == &protocol.wl_keyboard.iface) {
+        onKeyboard(app, opcode, args);
+    } else if (proxy.iface == &protocol.xdg_surface.iface) {
+        const ov = overlayByXdgSurface(app, proxy.id) orelse return;
+        if (opcode == protocol.xdg_surface.Event.configure) {
+            if (args.len >= 1 and args[0] == .uint) ov.config_serial = args[0].uint;
+            ov.configured_surface = true;
+            app.req(ov.xdg_surface, &protocol.xdg_surface.iface, protocol.xdg_surface.Request.ack_configure, &.{
+                .{ .uint = ov.config_serial },
+            });
+        }
+    } else if (proxy.iface == &protocol.xdg_toplevel.iface) {
+        const ov = overlayByToplevel(app, proxy.id) orelse return;
+        if (opcode == protocol.xdg_toplevel.Event.configure) {
+            if (args.len >= 2) {
+                if (args[0] == .int and args[0].int > 0) ov.pending_w = args[0].int;
+                if (args[1] == .int and args[1].int > 0) ov.pending_h = args[1].int;
+            }
+            ov.configured_toplevel = true;
+        } else if (opcode == protocol.xdg_toplevel.Event.close) {
+            app.cancelled = true;
+        }
+    } else if (proxy.iface == &protocol.wl_seat.iface) {
+        if (opcode == protocol.wl_seat.Event.capabilities) {
+            // Capability changes (e.g. hotplugged mouse) are rare; re-run setup.
+            app.client.refreshSeat() catch |e| {
+                if (app.fatal == null) app.fatal = e;
+            };
+            if (app.client.cursor_shape_device_id) |id| app.cursor_device = id;
+        }
+    }
+}
+
+fn onPointer(app: *App, opcode: u16, args: []const wire.Value) void {
+    if (opcode == protocol.wl_pointer.Event.enter) {
+        if (args.len >= 4) {
+            app.pointer.serial = args[0].uint;
+            app.last_serial = args[0].uint;
+            app.pointer.surface = args[1].object;
+            app.pointer.x = fixedToInt(args[2].fixed);
+            app.pointer.y = fixedToInt(args[3].fixed);
+            setCursor(app);
+        }
+    } else if (opcode == protocol.wl_pointer.Event.motion) {
+        if (args.len >= 3) {
+            const nx = fixedToInt(args[1].fixed);
+            const ny = fixedToInt(args[2].fixed);
+            const ov = app.drag orelse {
+                app.pointer.x = nx;
+                app.pointer.y = ny;
+                return;
+            };
+            const p = selection.clampPoint(nx, ny, ov.logical_w, ov.logical_h);
+            app.pointer.x = p.x;
+            app.pointer.y = p.y;
+            refresh(app);
+        }
+    } else if (opcode == protocol.wl_pointer.Event.button) {
+        if (args.len >= 4) {
+            const serial = args[0].uint;
+            const button = args[2].uint;
+            const state = args[3].uint;
+            app.pointer.serial = serial;
+            app.last_serial = serial;
+            if (button == 272 and state == 1) {
+                const ov = findBySurface(app, app.pointer.surface orelse return) orelse return;
+                app.drag = ov;
+                ov.dragging = true;
+                const p = selection.clampPoint(app.pointer.x, app.pointer.y, ov.logical_w, ov.logical_h);
+                app.drag_start = .{ .x = p.x, .y = p.y };
+                app.prev_rect = .{};
+                app.prev_ptr = .{ .x = app.pointer.x, .y = app.pointer.y };
+                app.pointer.down = true;
+                setCursor(app);
+                refresh(app);
+            } else if (button == 272 and state == 0) {
+                if (app.drag != null) finishDrag(app);
+            } else if (button == 273 and state == 1) {
+                app.cancelled = true;
+            }
+        }
+    } else if (opcode == protocol.wl_pointer.Event.leave) {
+        app.pointer.surface = null;
+    }
+}
+
+fn finishDrag(app: *App) void {
+    const ov = app.drag orelse return;
+    const rect = currentRect(app);
+    app.drag = null;
+    ov.dragging = false;
+    app.pointer.down = false;
+
+    if (rect.w < app.cfg.min_size or rect.h < app.cfg.min_size) {
+        if (log.verbose) log.debug("selection too small, cancelling", .{});
+        app.cancelled = true;
+        return;
+    }
+    app.result = .{
+        .output = ov.output,
+        .frame = ov.frame,
+        .rect = rect,
+        .mods = app.keyboard.mods,
+        .serial = app.last_serial,
+    };
+}
+
+fn onKeyboard(app: *App, opcode: u16, args: []const wire.Value) void {
+    if (opcode == protocol.wl_keyboard.Event.keymap) {
+        // The keymap is an XKB file descriptor we do not need (we only use
+        // layout-independent keys and modifier bits); close it.
+        if (args.len >= 2 and args[1] == .fd) csys.close(args[1].fd);
+    } else if (opcode == protocol.wl_keyboard.Event.enter) {
+        if (args.len >= 1) {
+            app.keyboard.serial = args[0].uint;
+            app.last_serial = args[0].uint;
+        }
+        app.keyboard.focus = if (args.len >= 2) args[1].object else null;
+    } else if (opcode == protocol.wl_keyboard.Event.leave) {
+        app.keyboard.focus = null;
+    } else if (opcode == protocol.wl_keyboard.Event.key) {
+        if (args.len >= 4) {
+            const key = args[2].uint;
+            const state = args[3].uint;
+            if (state == 1) {
+                if (key == 1) { // Escape
+                    app.cancelled = true;
+                } else if (key == 28) { // Enter: confirm an in-progress drag
+                    if (app.drag != null) finishDrag(app);
+                }
+            }
+            app.keyboard.serial = args[0].uint;
+            app.last_serial = args[0].uint;
+        }
+    } else if (opcode == protocol.wl_keyboard.Event.modifiers) {
+        if (args.len >= 2 and args[1] == .uint) app.keyboard.mods = args[1].uint;
+        if (args.len >= 1) {
+            app.keyboard.serial = args[0].uint;
+            app.last_serial = args[0].uint;
+        }
+    }
+}

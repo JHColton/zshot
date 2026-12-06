@@ -1,0 +1,7 @@
+zig-out/
+zig-out-*/
+.zig-cache/
+.zig-global-cache/
+dist/
+*.o
+.DS_Store

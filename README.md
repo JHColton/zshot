@@ -1,0 +1,161 @@
+# zshot
+
+A fast, native Wayland screenshot utility for **KDE Plasma 6**, written in Zig.
+
+Press your hotkey: every monitor freezes, a full-screen overlay appears, drag a
+region, release — the crop lands on your clipboard (or is saved, or both).
+
+```
+hotkey → freeze all outputs → drag → release → copy / save / both
+```
+
+Status: KDE fast path implemented end-to-end (KWin D-Bus capture, frozen
+overlay, region selection, PNG clipboard, atomic save, config/CLI). Verified on
+macOS for all logic, capture/overlay/clipboard are pending verification on a
+Fedora 45 KDE desktop — see [docs/fedora-testing.md](docs/fedora-testing.md).
+
+## Why KDE needs its own path
+
+KWin supports neither `wlr-screencopy` nor `ext-image-copy-capture`, and it has
+no `wlr-layer-shell`. Its supported screenshot API is the session D-Bus
+interface `org.kde.KWin.ScreenShot2`, which writes a raw frame to a pipe. zshot
+uses that (via `libsystemd`'s sd-bus loaded at runtime), then shows its own
+frozen fullscreen `xdg_toplevel` overlay per output. No portals, no PipeWire, no
+external screenshot tools.
+
+The frozen image is displayed by the compositor from shared memory; dragging
+only changes viewport rectangles and subsurface positions, so there are no
+pixel uploads while you select.
+
+## Requirements
+
+- Fedora 45 KDE Plasma 6 on Wayland (KWin 6.7.x expected; the API is stable
+  since Plasma 6.0).
+- At runtime: glibc and `libsystemd.so.0` (both always present on Fedora KDE).
+- To build: Zig **0.17.1**.
+
+## Build
+
+```sh
+# On Fedora:
+zig build -Doptimize=ReleaseSafe        # zig-out/bin/zshot
+
+# Cross-compile from macOS for Fedora x86_64:
+zig build -Dtarget=x86_64-linux-gnu.2.39 -Doptimize=ReleaseSafe
+
+# aarch64:
+zig build -Dtarget=aarch64-linux-gnu.2.39 -Doptimize=ReleaseSafe
+```
+
+The binary is a single dynamically linked executable (~0.5 MB stripped). It
+needs no libwayland, GTK, Qt, or PipeWire.
+
+## Install and authorize KWin
+
+KWin requires screenshot clients to be declared in a `.desktop` file:
+
+```sh
+install -Dm755 zig-out/bin/zshot ~/.local/bin/zshot
+zshot --setup        # writes ~/.local/share/applications/zshot.desktop
+zshot --selftest     # should report: selftest: OK
+```
+
+`--setup` writes the caller's canonical executable path as `Exec=` and adds
+`X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2`. Re-run it after
+moving or rebuilding the binary to a different path. If KWin still refuses,
+run `kbuildsycoca6` or log out and back in.
+
+Bind a shortcut: **System Settings → Keyboard → Shortcuts → Custom → New…**,
+command `~/.local/bin/zshot`.
+
+## Usage
+
+```sh
+zshot                      # freeze + drag-to-capture overlay
+zshot --save               # this invocation saves instead of copying
+zshot --both               # copy and save
+zshot --full               # capture the active screen immediately (saves)
+zshot --output DP-2        # capture a named monitor (with --full/--capture-file)
+zshot --demo               # overlay + selection with synthetic frames (no capture)
+zshot --capture-file out.png
+zshot --selftest
+zshot --setup
+zshot --print-config
+```
+
+During a drag: **Shift** = save, **Ctrl** = copy + save, **Esc** / right-click =
+cancel. Releasing the mouse confirms (no extra click needed). The badge shows
+the crop size in real pixels.
+
+Exit codes: `0` ok, `1` cancelled, `2` usage/config, `3` environment
+(Wayland/D-Bus/KWin permission), `4` capture, `5` save/clipboard.
+
+## Configuration
+
+`~/.config/zshot/config` (or `$XDG_CONFIG_HOME/zshot/config`):
+
+```ini
+[general]
+# copy | save | both
+default_action = copy
+# empty = <XDG Pictures>/Screenshots
+save_dir =
+filename = Screenshot_%Y-%m-%d_%H-%M-%S.png
+# never | save | always
+notify = save
+include_cursor = false
+
+[ui]
+dim = true
+dim_opacity = 0.45
+border_width = 2
+crosshair = true
+show_size = true
+```
+
+Supported filename substitutions: `%Y %m %d %H %M %S %s` (epoch) and `%%`.
+CLI flags override the file; explicit `--copy/--save/--both` also override the
+Shift/Ctrl modifiers.
+
+## Known limitations
+
+- **KDE-only fast path.** GNOME/Mutter does not expose these protocols; the
+  portal fallback is not implemented yet.
+- **Freeze is an overlay, not a compositor freeze.** Capture happens before any
+  window is mapped, then the frozen frame is shown. KWin may animate the
+  fullscreen window briefly depending on your Plasma settings.
+- **Selection is limited to the monitor where the drag starts.** Multi-monitor
+  capture works, but a rectangle cannot span two outputs (v1).
+- **Clipboard owner is a forked child** (like `wl-copy`). It stays alive until
+  the selection is replaced or ~5 minutes pass.
+- **Panels set to always-visible can remain above fullscreen windows** on some
+  Plasma configurations.
+- No annotation/editor, upload, OCR, window capture, or Flatpak sandbox support.
+- The `.desktop` authorization is KDE's documented third-party mechanism; a
+  rebuilt/moved binary needs `zshot --setup` again.
+
+## Troubleshooting
+
+| Symptom | Fix |
+| --- | --- |
+| `KWin refused the capture: not authorized` | `zshot --setup`, then `kbuildsycoca6` or re-login |
+| `could not load libsystemd.so.0` | install `systemd-libs` (normally present) |
+| `WAYLAND_DISPLAY / XDG_RUNTIME_DIR are not set` | run inside the Plasma session, not a bare SSH shell |
+| Overlay appears but keys don't work | the window needs focus; click the overlay once. Dragging still works |
+| Capture is black / stale | run `zshot --selftest` and report the output |
+| Everything else | `zshot --verbose --selftest`, `zshot --demo` to isolate overlay vs capture |
+
+## Development
+
+```sh
+zig build test          # unit tests (macOS or Linux)
+zig build               # default cross target on non-Linux hosts
+zig build -Doptimize=ReleaseSafe
+```
+
+Layout: `src/wl` (Wayland wire protocol + client), `src/ui` (overlay, selection,
+badge), `src/kwin` (sd-bus + ScreenShot2), `src/img` (PNG), `tools/protogen`
+(protocol XML → Zig metadata). See [docs/architecture.md](docs/architecture.md).
+
+License: MIT. Vendored protocol XML is MIT (wayland/wayland-protocols); bitmap
+font data is public domain.

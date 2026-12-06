@@ -1,0 +1,82 @@
+const std = @import("std");
+
+const protocol_files = [_][]const u8{
+    "wayland.xml",
+    "xdg-shell.xml",
+    "xdg-output-unstable-v1.xml",
+    "viewporter.xml",
+    "cursor-shape-v1.xml",
+    "xdg-activation-v1.xml",
+};
+
+pub fn build(b: *std.Build) void {
+    const host_os = b.graph.host.result.os.tag;
+
+    // This project targets Linux/Wayland. When building from a non-Linux host
+    // (e.g. macOS during development), default to a dynamically linked
+    // x86_64-linux-gnu binary that runs on Fedora. Override with -Dtarget=...
+    const default_target: std.Target.Query = if (host_os == .linux)
+        .{}
+    else
+        .{
+            .cpu_arch = .x86_64,
+            .os_tag = .linux,
+            .abi = .gnu,
+            .glibc_version = .{ .major = 2, .minor = 39, .patch = 0 },
+        };
+
+    const target = b.standardTargetOptions(.{ .default_target = default_target });
+    const optimize = b.standardOptimizeOption(.{});
+    const strip = b.option(bool, "strip", "Strip debug symbols from the binary") orelse (optimize != .debug);
+
+    // Host tool: protocol XML -> Zig metadata (generated at build time).
+    const protogen = b.addExecutable(.{
+        .name = "protogen",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/protogen/main.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+            .link_libc = true,
+        }),
+    });
+    const gen = b.addRunArtifact(protogen);
+    for (protocol_files) |name| {
+        gen.addFileArg(b.path(b.fmt("protocol/{s}", .{name})));
+    }
+    const proto_src = gen.addOutputFileArg("protocol_gen.zig");
+    const protocol_mod = b.createModule(.{ .root_source_file = proto_src });
+
+    const exe_mod = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .strip = strip,
+        .imports = &.{
+            .{ .name = "protocol", .module = protocol_mod },
+        },
+    });
+    const exe = b.addExecutable(.{ .name = "zshot", .root_module = exe_mod });
+    b.installArtifact(exe);
+
+    // Unit tests run on the build host. They exercise portable modules
+    // (wire format, selection math, PNG, config, mocked KWin D-Bus calls).
+    const test_mod = b.createModule(.{
+        .root_source_file = b.path("src/tests.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "protocol", .module = protocol_mod },
+        },
+    });
+    const tests = b.addTest(.{ .root_module = test_mod });
+    const run_tests = b.addRunArtifact(tests);
+    const test_step = b.step("test", "Run unit tests");
+    test_step.dependOn(&run_tests.step);
+
+    const run_cmd = b.addRunArtifact(exe);
+    run_cmd.addPassthruArgs();
+    const run_step = b.step("run", "Run zshot (must be a Linux target or host)");
+    run_step.dependOn(&run_cmd.step);
+}

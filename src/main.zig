@@ -1,0 +1,588 @@
+//! zshot entry point and CLI.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const csys = @import("csys.zig");
+const log = @import("log.zig");
+const config = @import("config.zig");
+const actions = @import("actions.zig");
+const bus = @import("kwin/bus.zig");
+const sd_bus = @import("kwin/sd_bus.zig");
+const screenshooter = @import("kwin/screenshooter.zig");
+const setup = @import("kwin/setup.zig");
+const png = @import("img/png.zig");
+const wlclient = @import("wl/client.zig");
+const clipboard = @import("wl/clipboard.zig");
+const overlay_mod = @import("ui/overlay.zig");
+
+pub const version = "0.1.0";
+
+const Mode = enum { overlay, capture_file, selftest, setup, version, help, print_config };
+
+const Cli = struct {
+    mode: Mode = .overlay,
+    path: ?[]const u8 = null,
+    output: ?[]const u8 = null,
+    verbose: bool = false,
+    include_cursor: bool = false,
+    action: ?config.Action = null,
+    dir: ?[]const u8 = null,
+    filename: ?[]const u8 = null,
+    no_dim: bool = false,
+    dim_opacity: ?f32 = null,
+    no_crosshair: bool = false,
+    no_size: bool = false,
+    no_notify: bool = false,
+    demo: bool = false,
+};
+
+pub fn main(init: std.process.Init.Minimal) !void {
+    csys.ignoreSigpipe();
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const code = run(arena.allocator(), init);
+    std.process.exit(code);
+}
+
+fn usage() void {
+    const text =
+        \\zshot — fast Wayland screenshot utility for KDE Plasma
+        \\
+        \\Usage: zshot [options]
+        \\
+        \\  (no options)             Freeze screens, drag to capture
+        \\  --copy | --save | --both Override the default confirm action
+        \\  --full                   Capture the active screen without the overlay
+        \\  --output NAME            With --full/--capture-file: choose an output
+        \\  --dir PATH               Save directory (default Pictures/Screenshots)
+        \\  --filename TEMPLATE      Filename template (%Y %m %d %H %M %S %s)
+        \\  --no-dim                 Do not dim outside the selection
+        \\  --dim-opacity N          Dim opacity, 0.0 - 1.0
+        \\  --no-crosshair           Hide the crosshair guides
+        \\  --no-size                Hide the selection size badge
+        \\  --include-cursor         Capture the pointer too
+        \\  --no-notify              Do not send desktop notifications
+        \\  --capture-file PATH      Capture the active screen to PATH (no overlay)
+        \\  --print-config           Print effective configuration and exit
+        \\  --demo                   Overlay + selection with synthetic frames (no capture)
+        \\  --selftest               Diagnose Wayland/D-Bus/KWin capture
+        \\  --setup                  Install the .desktop authorization for KWin
+        \\  --verbose                Verbose diagnostics
+        \\  --version, --help
+        \\
+        \\At confirm time: Shift = save, Ctrl = copy + save.
+        \\Exit codes: 0 ok, 1 cancelled, 2 usage, 3 environment, 4 capture, 5 output
+        \\
+    ;
+    csys.writeFd(1, text) catch {};
+}
+
+fn parseArgs(a: std.mem.Allocator, init: std.process.Init.Minimal, cli: *Cli) !bool {
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(a);
+    var it = std.process.Args.Iterator.init(init.args);
+    while (it.next()) |arg| try argv.append(a, arg);
+
+    var i: usize = 1;
+    while (i < argv.items.len) : (i += 1) {
+        const arg = argv.items[i];
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            cli.mode = .help;
+        } else if (std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "-V")) {
+            cli.mode = .version;
+        } else if (std.mem.eql(u8, arg, "--verbose")) {
+            cli.verbose = true;
+        } else if (std.mem.eql(u8, arg, "--include-cursor")) {
+            cli.include_cursor = true;
+        } else if (std.mem.eql(u8, arg, "--copy")) {
+            cli.action = .copy;
+        } else if (std.mem.eql(u8, arg, "--save")) {
+            cli.action = .save;
+        } else if (std.mem.eql(u8, arg, "--both")) {
+            cli.action = .both;
+        } else if (std.mem.eql(u8, arg, "--no-dim")) {
+            cli.no_dim = true;
+        } else if (std.mem.eql(u8, arg, "--no-crosshair")) {
+            cli.no_crosshair = true;
+        } else if (std.mem.eql(u8, arg, "--no-size")) {
+            cli.no_size = true;
+        } else if (std.mem.eql(u8, arg, "--no-notify")) {
+            cli.no_notify = true;
+        } else if (std.mem.eql(u8, arg, "--dim-opacity")) {
+            i += 1;
+            if (i >= argv.items.len) return fail("--dim-opacity requires a value");
+            cli.dim_opacity = std.fmt.parseFloat(f32, argv.items[i]) catch {
+                return fail("--dim-opacity expects a number between 0 and 1");
+            };
+        } else if (std.mem.eql(u8, arg, "--demo")) {
+            cli.demo = true;
+        } else if (std.mem.eql(u8, arg, "--selftest")) {
+            cli.mode = .selftest;
+        } else if (std.mem.eql(u8, arg, "--setup")) {
+            cli.mode = .setup;
+        } else if (std.mem.eql(u8, arg, "--print-config")) {
+            cli.mode = .print_config;
+        } else if (std.mem.eql(u8, arg, "--full")) {
+            cli.mode = .capture_file; // full-screen capture without overlay
+        } else if (std.mem.eql(u8, arg, "--capture-file")) {
+            i += 1;
+            if (i >= argv.items.len) return fail("--capture-file requires a path");
+            cli.mode = .capture_file;
+            cli.path = argv.items[i];
+        } else if (std.mem.eql(u8, arg, "--output")) {
+            i += 1;
+            if (i >= argv.items.len) return fail("--output requires an output name");
+            cli.output = argv.items[i];
+        } else if (std.mem.eql(u8, arg, "--dir")) {
+            i += 1;
+            if (i >= argv.items.len) return fail("--dir requires a path");
+            cli.dir = argv.items[i];
+        } else if (std.mem.eql(u8, arg, "--filename")) {
+            i += 1;
+            if (i >= argv.items.len) return fail("--filename requires a value");
+            cli.filename = argv.items[i];
+        } else {
+            log.err("unknown argument '{s}'", .{arg});
+            return false;
+        }
+    }
+    return true;
+}
+
+fn fail(comptime msg: []const u8) bool {
+    log.err(msg, .{});
+    return false;
+}
+
+fn env(init: std.process.Init.Minimal, key: []const u8) ?[]const u8 {
+    return init.environ.getPosix(key);
+}
+
+fn effectiveConfig(a: std.mem.Allocator, cli: Cli) config.Config {
+    var cfg = config.load(a);
+    if (cli.dir) |d| cfg.save_dir = d;
+    if (cli.filename) |f| cfg.filename = f;
+    if (cli.no_dim) cfg.dim = false;
+    if (cli.dim_opacity) |o| cfg.dim_opacity = std.math.clamp(o, 0.0, 1.0);
+    if (cli.no_crosshair) cfg.crosshair = false;
+    if (cli.no_size) cfg.show_size = false;
+    if (cli.include_cursor) cfg.include_cursor = true;
+    if (cli.no_notify) cfg.notify = .never;
+    if (cli.action) |act| cfg.default_action = act;
+    return cfg;
+}
+
+fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) u8 {
+    var cli = Cli{};
+    const ok = parseArgs(a, init, &cli) catch {
+        log.err("out of memory", .{});
+        return 6;
+    };
+    if (!ok) {
+        usage();
+        return 2;
+    }
+    log.verbose = cli.verbose;
+
+    return switch (cli.mode) {
+        .help => blk: {
+            usage();
+            break :blk 0;
+        },
+        .version => blk: {
+            var buf: [128]u8 = undefined;
+            const msg = std.fmt.bufPrint(&buf, "zshot {s}\n", .{version}) catch "zshot\n";
+            csys.writeFd(1, msg) catch {};
+            break :blk 0;
+        },
+        .print_config => blk: {
+            const cfg = effectiveConfig(a, cli);
+            const text = config.writeEffective(a, cfg) catch break :blk 6;
+            csys.writeFd(1, text) catch {};
+            break :blk 0;
+        },
+        .setup => runSetup(a),
+        .selftest => runSelftest(a, init),
+        .capture_file => runCaptureFile(a, cli),
+        .overlay => runOverlay(a, cli),
+    };
+}
+
+fn optsFor(cli: Cli) bus.Options {
+    return .{ .native_resolution = true, .include_cursor = cli.include_cursor };
+}
+
+fn describeOpenError(e: anyerror) u8 {
+    switch (e) {
+        bus.Error.LibraryMissing => {
+            log.err("could not load libsystemd.so.0 (needed for KWin's D-Bus capture API)", .{});
+            log.info("on Fedora this is provided by the systemd-libs package", .{});
+            return 3;
+        },
+        bus.Error.ConnectFailed => {
+            log.err("could not connect to the session D-Bus", .{});
+            log.info("are you running inside a Plasma Wayland session?", .{});
+            return 3;
+        },
+        else => {
+            log.err("unexpected D-Bus setup error: {s}", .{@errorName(e)});
+            return 3;
+        },
+    }
+}
+
+fn describeCaptureError(e: anyerror) u8 {
+    switch (e) {
+        bus.Error.NotAuthorized => {
+            log.err("KWin refused the capture: not authorized", .{});
+            log.info("run `zshot --setup` once to install ~/.local/share/applications/zshot.desktop,", .{});
+            log.info("then retry. (KWin matches the .desktop Exec against this executable.)", .{});
+            return 3;
+        },
+        bus.Error.InvalidScreen => {
+            log.err("KWin does not know that output name", .{});
+            log.info("check the monitor name reported by your compositor (e.g. eDP-1)", .{});
+            return 4;
+        },
+        bus.Error.Cancelled => {
+            log.info("capture cancelled", .{});
+            return 1;
+        },
+        bus.Error.LibraryMissing, bus.Error.ConnectFailed => return describeOpenError(e),
+        screenshooter.Error.Timeout => {
+            log.err("timed out waiting for KWin to write the capture", .{});
+            return 4;
+        },
+        else => {
+            log.err("capture failed: {s}", .{@errorName(e)});
+            return 4;
+        },
+    }
+}
+
+fn openBackend() bus.Error!sd_bus.SdBus {
+    return sd_bus.SdBus.open();
+}
+
+fn envWaylandMissing() bool {
+    const display = csys.getenvStr("WAYLAND_DISPLAY");
+    const runtime = csys.getenvStr("XDG_RUNTIME_DIR");
+    return display == null or runtime == null;
+}
+
+fn requireWayland() bool {
+    if (envWaylandMissing()) {
+        log.err("WAYLAND_DISPLAY / XDG_RUNTIME_DIR are not set", .{});
+        log.info("run zshot from a terminal inside your Plasma Wayland session", .{});
+        return false;
+    }
+    return true;
+}
+
+fn runCaptureFile(a: std.mem.Allocator, cli: Cli) u8 {
+    if (!requireWayland()) return 3;
+    const cfg = effectiveConfig(a, cli);
+
+    var dbus = openBackend() catch |e| return describeOpenError(e);
+    defer dbus.close();
+    const backend = dbus.backend();
+
+    const opts = bus.Options{ .native_resolution = true, .include_cursor = cfg.include_cursor };
+    var frame = if (cli.output) |name|
+        screenshooter.captureScreen(a, backend, name, opts) catch |e| return describeCaptureError(e)
+    else
+        screenshooter.captureActive(a, backend, opts) catch |e| return describeCaptureError(e);
+    defer frame.deinit();
+
+    const path = cli.path orelse blk: {
+        const dir = actions.resolveSaveDir(a, cfg.save_dir);
+        const name = actions.formatFilename(a, cfg.filename, csys.nowSeconds()) catch {
+            log.err("invalid filename template", .{});
+            return 2;
+        };
+        break :blk actions.save(a, dir, name, png.encodeBgraRegion(a, frame.pixels, frame.stride, 0, 0, frame.width, frame.height) catch {
+            log.err("PNG encoding failed", .{});
+            return 5;
+        }) catch |e| {
+            log.err("could not save capture: {s}", .{@errorName(e)});
+            return 5;
+        };
+    };
+
+    if (cli.path != null) {
+        const data = png.encodeBgraRegion(a, frame.pixels, frame.stride, 0, 0, frame.width, frame.height) catch {
+            log.err("PNG encoding failed", .{});
+            return 5;
+        };
+        writeFile(path, data) catch |e| {
+            log.err("could not write {s}: {s}", .{ path, @errorName(e) });
+            return 5;
+        };
+    }
+
+    log.info("captured {s} {d}x{d} -> {s}", .{ frame.screen, frame.width, frame.height, path });
+    if (cfg.notify != .never) {
+        var buf: [1200]u8 = undefined;
+        const body = std.fmt.bufPrint(&buf, "Saved {s}", .{path}) catch "Screenshot saved";
+        actions.notify("zshot", body);
+    }
+    return 0;
+}
+
+fn writeFile(path: []const u8, data: []const u8) !void {
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (path.len >= path_buf.len) return error.NameTooLong;
+    @memcpy(path_buf[0..path.len], path);
+    path_buf[path.len] = 0;
+    const fd = try csys.createFile(@ptrCast(&path_buf), 0o644);
+    defer csys.close(fd);
+    try csys.writeFd(fd, data);
+}
+
+fn runSetup(a: std.mem.Allocator) u8 {
+    const result = setup.install(a) catch |e| {
+        switch (e) {
+            error.Unsupported => log.err("--setup is only supported on Linux", .{}),
+            error.NoHome => log.err("HOME is not set", .{}),
+            else => log.err("setup failed: {s}", .{@errorName(e)}),
+        }
+        return 3;
+    };
+
+    log.info("installed {s}", .{result.desktop_path});
+    log.info("  Exec={s}", .{result.exe_path});
+    log.info("", .{});
+    log.info("Next: bind zshot to a shortcut", .{});
+    log.info("  System Settings -> Keyboard -> Shortcuts -> Custom -> Edit -> New...", .{});
+    log.info("  Command: {s}", .{result.exe_path});
+    log.info("", .{});
+    log.info("If KWin still reports NoAuthorized, run `kbuildsycoca6` (or log out/in).", .{});
+    log.info("After moving the zshot binary, re-run `zshot --setup`.", .{});
+    return 0;
+}
+
+fn runSelftest(a: std.mem.Allocator, init: std.process.Init.Minimal) u8 {
+    log.info("zshot {s} selftest ({s}-{s})", .{ version, @tagName(builtin.os.tag), @tagName(builtin.cpu.arch) });
+
+    var problems: u8 = 0;
+    if (env(init, "WAYLAND_DISPLAY")) |v| {
+        log.info("WAYLAND_DISPLAY={s}", .{v});
+    } else {
+        log.err("WAYLAND_DISPLAY is not set", .{});
+        problems += 1;
+    }
+    if (env(init, "XDG_RUNTIME_DIR")) |v| {
+        log.info("XDG_RUNTIME_DIR={s}", .{v});
+    } else {
+        log.err("XDG_RUNTIME_DIR is not set", .{});
+        problems += 1;
+    }
+    if (env(init, "DBUS_SESSION_BUS_ADDRESS")) |v| {
+        log.info("DBUS_SESSION_BUS_ADDRESS={s}", .{v});
+    } else {
+        log.info("DBUS_SESSION_BUS_ADDRESS not set (sd-bus will use the default user bus)", .{});
+    }
+
+    const client = wlclient.Client.connect(
+        a,
+        env(init, "WAYLAND_DISPLAY"),
+        env(init, "XDG_RUNTIME_DIR"),
+        null,
+        null,
+    ) catch |e| {
+        log.err("Wayland connect failed: {s}", .{@errorName(e)});
+        log.info("this must run inside a Plasma Wayland session", .{});
+        return 3;
+    };
+    defer client.deinit();
+    log.info("wayland: connected", .{});
+    for (client.outputs.items) |o| {
+        log.info("output: {s} ({s}) logical={d}x{d}+{d},{d} scale={d}", .{
+            if (o.name().len > 0) o.name() else "?",
+            if (o.description().len > 0) o.description() else "no description",
+            o.logical_w,
+            o.logical_h,
+            o.logical_x,
+            o.logical_y,
+            o.scale,
+        });
+    }
+
+    var dbus = openBackend() catch |e| return describeOpenError(e);
+    defer dbus.close();
+    const backend = dbus.backend();
+    log.info("D-Bus: connected", .{});
+
+    const opts = bus.Options{ .native_resolution = true, .include_cursor = false };
+    const t0 = csys.nowMs();
+    var frame = screenshooter.captureActive(a, backend, opts) catch |e| {
+        const code = describeCaptureError(e);
+        log.err("capture failed: {s}", .{@errorName(e)});
+        return if (code == 1) 1 else code;
+    };
+    defer frame.deinit();
+    const capture_ms = csys.nowMs() - t0;
+
+    log.info("capture ok: screen={s} {d}x{d} stride={d} format={d} scale={d:.2} in {d} ms", .{
+        frame.screen, frame.width, frame.height, frame.stride, frame.format, frame.scale, capture_ms,
+    });
+
+    const t1 = csys.nowMs();
+    const data = png.encodeBgraRegion(a, frame.pixels, frame.stride, 0, 0, frame.width, frame.height) catch {
+        log.err("PNG encoding failed", .{});
+        return 5;
+    };
+    log.info("png ok: {d} bytes in {d} ms", .{ data.len, csys.nowMs() - t1 });
+
+    if (problems > 0) {
+        log.err("selftest finished with {d} environment problem(s)", .{problems});
+        return 3;
+    }
+    log.info("selftest: OK", .{});
+    return 0;
+}
+
+fn runOverlay(a: std.mem.Allocator, cli: Cli) u8 {
+    if (!requireWayland()) return 3;
+    const cfg = effectiveConfig(a, cli);
+
+    const client = wlclient.Client.connect(
+        a,
+        csys.getenvStr("WAYLAND_DISPLAY"),
+        csys.getenvStr("XDG_RUNTIME_DIR"),
+        null,
+        null,
+    ) catch |e| {
+        log.err("Wayland connect failed: {s}", .{@errorName(e)});
+        log.info("this must run inside a Plasma Wayland session", .{});
+        return 3;
+    };
+    defer client.deinit();
+
+    var dbus_opt: ?sd_bus.SdBus = null;
+    if (!cli.demo) {
+        dbus_opt = openBackend() catch |e| return describeOpenError(e);
+    }
+    defer if (dbus_opt) |*d| d.close();
+    const backend: ?bus.Backend = if (dbus_opt) |*d| d.backend() else null;
+
+    const ov_cfg = overlay_mod.Config{
+        .dim = cfg.dim,
+        .dim_opacity = cfg.dim_opacity,
+        .border_width = cfg.border_width,
+        .crosshair = cfg.crosshair,
+        .show_size = cfg.show_size,
+        .include_cursor = cfg.include_cursor,
+        .demo = cli.demo,
+    };
+    const app = overlay_mod.start(a, client, backend, ov_cfg) catch |e| {
+        switch (e) {
+            overlay_mod.Error.NoOutputs => log.err("no usable outputs found", .{}),
+            overlay_mod.Error.ConfigureTimeout => log.err("timed out waiting for the compositor to configure the overlay", .{}),
+            else => return describeCaptureError(e),
+        }
+        return 4;
+    };
+    defer app.deinit();
+
+    if (log.verbose) log.debug("froze {d} output(s)", .{app.overlays.items.len});
+    overlay_mod.run(app) catch |e| {
+        log.err("event loop failed: {s}", .{@errorName(e)});
+        return 4;
+    };
+
+    if (app.cancelled) {
+        log.info("cancelled", .{});
+        return 1;
+    }
+    const result = app.result orelse {
+        log.err("no selection", .{});
+        return 4;
+    };
+    const pr = overlay_mod.selection.mapToPixels(
+        result.rect,
+        result.output.logical_w,
+        result.output.logical_h,
+        result.frame.width,
+        result.frame.height,
+    ) orelse {
+        log.err("empty selection", .{});
+        return 1;
+    };
+
+    const t0 = csys.nowMs();
+    const png_bytes = png.encodeBgraRegion(
+        a,
+        result.frame.pixels,
+        result.frame.stride,
+        pr.x,
+        pr.y,
+        pr.w,
+        pr.h,
+    ) catch {
+        log.err("PNG encoding failed", .{});
+        return 5;
+    };
+    const encode_ms = csys.nowMs() - t0;
+
+    const action = config.resolveAction(cfg.default_action, cli.action, result.mods);
+    const want_copy = action == .copy or action == .both;
+    const want_save = action == .save or action == .both;
+
+    // Save first, while the overlay is still up (no focus requirements).
+    var saved_path: ?[]const u8 = null;
+    if (want_save) {
+        const dir = actions.resolveSaveDir(a, cfg.save_dir);
+        const name = actions.formatFilename(a, cfg.filename, csys.nowSeconds()) catch {
+            log.err("invalid filename template", .{});
+            return 2;
+        };
+        saved_path = actions.save(a, dir, name, png_bytes) catch |e| {
+            log.err("could not save screenshot: {s}", .{@errorName(e)});
+            return 5;
+        };
+        if (cfg.notify != .never) {
+            var buf: [1200]u8 = undefined;
+            const body = std.fmt.bufPrint(&buf, "Saved {s}", .{saved_path.?}) catch "Screenshot saved";
+            actions.notify("zshot", body);
+        }
+    }
+
+    // Take the clipboard selection while the overlay still has focus.
+    var clip_state: ?*clipboard.State = null;
+    var copy_failed = false;
+    if (want_copy) {
+        clip_state = clipboard.setup(a, client, result.serial, png_bytes) catch |e| blk: {
+            log.err("clipboard setup failed: {s}", .{@errorName(e)});
+            copy_failed = true;
+            break :blk null;
+        };
+    }
+
+    overlay_mod.teardown(app);
+
+    if (clip_state) |st| {
+        if (cfg.notify == .always) {
+            var buf: [256]u8 = undefined;
+            const body = std.fmt.bufPrint(&buf, "Copied {d}x{d} screenshot", .{ pr.w, pr.h }) catch "Copied screenshot";
+            actions.notify("zshot", body);
+        }
+        const pid = csys.forkProcess() catch {
+            log.err("could not fork the clipboard owner", .{});
+            return 5;
+        };
+        if (pid == 0) {
+            clipboard.serve(client, st);
+            csys.exitProcess(0);
+        }
+        // The child owns the selection now; the parent must not touch the
+        // Wayland connection again.
+        std.process.exit(0);
+    }
+
+    if (saved_path) |p| {
+        log.info("saved {s} ({d}x{d} pixels, encode {d} ms)", .{ p, pr.w, pr.h, encode_ms });
+    }
+    if (copy_failed) return 5;
+    return 0;
+}

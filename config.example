@@ -1,0 +1,31 @@
+# zshot configuration — copy to ~/.config/zshot/config
+#
+# CLI flags override these values.
+
+[general]
+# What a normal confirm (mouse release) does: copy | save | both.
+default_action = copy
+
+# Empty means "<XDG Pictures dir>/Screenshots".
+save_dir =
+
+# Supported: %Y %m %d %H %M %S %s (epoch) and %%.
+filename = Screenshot_%Y-%m-%d_%H-%M-%S.png
+
+# Desktop notification: never | save | always.
+notify = save
+
+# Include the pointer in captures (default false).
+include_cursor = false
+
+[ui]
+# Dim everything outside the selection.
+dim = true
+# 0.0 (transparent) .. 1.0 (opaque black).
+dim_opacity = 0.45
+# Selection border thickness in logical pixels.
+border_width = 2
+# Crosshair guides while dragging.
+crosshair = true
+# Live "W x H" badge in device pixels.
+show_size = true
