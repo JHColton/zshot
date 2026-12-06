@@ -76,10 +76,23 @@ fn captureImpl(
         log.err("unsupported KWin image format {d}", .{reply.format});
         return Error.CaptureFailed;
     };
-    if (reply.stride < reply.width * bpp) return Error.CaptureFailed;
+    log.info("KWin frame: {d}x{d} stride={d} format={d} bpp={d} scale={d:.2}", .{
+        reply.width, reply.height, reply.stride, reply.format, bpp, reply.scale,
+    });
+    if (reply.stride < reply.width * bpp) {
+        log.err("invalid stride {d}: {d}x{d} format {d} needs at least {d} bytes/row", .{
+            reply.stride, reply.width, reply.height, reply.format, reply.width * bpp,
+        });
+        return Error.CaptureFailed;
+    }
 
     const expected: usize = @as(usize, reply.stride) * reply.height;
-    if (expected == 0 or expected > 512 * 1024 * 1024) return Error.CaptureFailed;
+    if (expected == 0 or expected > 512 * 1024 * 1024) {
+        log.err("implausible frame size: {d}x{d} stride={d} => {d} bytes", .{
+            reply.width, reply.height, reply.stride, expected,
+        });
+        return Error.CaptureFailed;
+    }
 
     var pixels = try a.alloc(u8, expected);
     errdefer a.free(pixels);
