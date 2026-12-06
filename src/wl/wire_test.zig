@@ -345,3 +345,11 @@ test "socketpair fd passing" {
     try std.testing.expectEqualStrings("hi", buf[0..n]);
     try std.testing.expectEqual(@as(usize, 1), fds.items.len);
 }
+
+test "value accessors tolerate mismatched tags" {
+    try std.testing.expectEqual(@as(?u32, 5), (wire.Value{ .int = 5 }).asUint());
+    try std.testing.expectEqual(@as(?i32, 5), (wire.Value{ .uint = 5 }).asInt());
+    try std.testing.expectEqual(@as(?u32, null), (wire.Value{ .fixed = 1 }).asUint());
+    try std.testing.expectEqual(@as(?i32, 7), (wire.Value{ .fixed = 7 }).asFixed());
+    try std.testing.expectEqual(@as(?[]const u8, null), (wire.Value{ .uint = 1 }).asString());
+}

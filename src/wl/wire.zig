@@ -26,6 +26,53 @@ pub const Value = union(enum) {
     new_id: u32,
     array: []const u8,
     fd: csys.fd_t,
+
+    /// Safe accessors: never panic on a mismatched tag (protocol errors should
+    /// be handled, not crash the client).
+    pub fn asUint(self: Value) ?u32 {
+        return switch (self) {
+            .uint => |v| v,
+            .int => |v| std.math.cast(u32, v),
+            else => null,
+        };
+    }
+
+    pub fn asInt(self: Value) ?i32 {
+        return switch (self) {
+            .int => |v| v,
+            .uint => |v| std.math.cast(i32, v),
+            else => null,
+        };
+    }
+
+    pub fn asFixed(self: Value) ?i32 {
+        return switch (self) {
+            .fixed => |v| v,
+            .int => |v| v,
+            else => null,
+        };
+    }
+
+    pub fn asObject(self: Value) ?u32 {
+        return switch (self) {
+            .object => |v| v,
+            else => null,
+        };
+    }
+
+    pub fn asString(self: Value) ?[]const u8 {
+        return switch (self) {
+            .string => |v| v,
+            else => null,
+        };
+    }
+
+    pub fn asFd(self: Value) ?csys.fd_t {
+        return switch (self) {
+            .fd => |v| v,
+            else => null,
+        };
+    }
 };
 
 pub const Error = error{

@@ -264,17 +264,21 @@ pub const Client = struct {
         }
         if (proxy.iface == &protocol.xdg_wm_base.iface) {
             if (opcode == protocol.xdg_wm_base.Event.ping) {
-                if (args.len >= 1 and args[0] == .uint) {
-                    self.conn.request(proxy.id, &protocol.xdg_wm_base.iface, protocol.xdg_wm_base.Request.pong, &.{.{ .uint = args[0].uint }}) catch |e| {
-                        self.fatal = e;
-                    };
+                if (args.len >= 1) {
+                    if (args[0].asUint()) |serial| {
+                        self.conn.request(proxy.id, &protocol.xdg_wm_base.iface, protocol.xdg_wm_base.Request.pong, &.{.{ .uint = serial }}) catch |e| {
+                            self.fatal = e;
+                        };
+                    }
                 }
             }
             return;
         }
         if (proxy.iface == &protocol.wl_seat.iface) {
             if (opcode == protocol.wl_seat.Event.capabilities) {
-                if (args.len >= 1 and args[0] == .uint) self.seat.capabilities = args[0].uint;
+                if (args.len >= 1) {
+                    if (args[0].asUint()) |caps| self.seat.capabilities = caps;
+                }
             }
             if (self.user_event) |f| f(self.user_ctx, proxy, opcode, args);
             return;
@@ -285,14 +289,14 @@ pub const Client = struct {
     fn onRegistry(self: *Client, opcode: u16, args: []const wire.Value) !void {
         if (opcode == protocol.wl_registry.Event.global) {
             if (args.len < 3) return;
-            const name = args[0].uint;
-            const iface_name = args[1].string orelse return;
-            const version = args[2].uint;
+            const name = args[0].asUint() orelse return;
+            const iface_name = args[1].asString() orelse return;
+            const version = args[2].asUint() orelse return;
             const copy = try self.a.dupe(u8, iface_name);
             try self.globals.append(self.a, .{ .name = name, .interface = copy, .version = version });
         } else if (opcode == protocol.wl_registry.Event.global_remove) {
             if (args.len < 1) return;
-            const name = args[0].uint;
+            const name = args[0].asUint() orelse return;
             for (self.outputs.items) |o| {
                 if (o.registry_name == name) o.removed = true;
             }
@@ -301,45 +305,60 @@ pub const Client = struct {
 
     fn onOutput(self: *Client, out: *Output, opcode: u16, args: []const wire.Value) void {
         _ = self;
-        if (opcode == protocol.wl_output.Event.scale) {
-            if (args.len >= 1 and args[0] == .int) out.scale = args[0].int;
-        } else if (opcode == protocol.wl_output.Event.geometry) {
-            if (args.len >= 8) {
-                out.transform = args[7].uint;
-            }
-        } else if (opcode == protocol.wl_output.Event.name) {
-            if (args.len >= 1 and args[0] == .string) {
-                if (args[0].string) |s| out.setName(s);
-            }
-        } else if (opcode == protocol.wl_output.Event.description) {
-            if (args.len >= 1 and args[0] == .string) {
-                if (args[0].string) |s| out.setDescription(s);
-            }
+        switch (opcode) {
+            protocol.wl_output.Event.scale => {
+                if (args.len >= 1) {
+                    if (args[0].asInt()) |v| out.scale = v;
+                }
+            },
+            protocol.wl_output.Event.geometry => {
+                // x, y, physical_width, physical_height, subpixel (int),
+                // make (string), model (string), transform (int enum).
+                if (args.len >= 8) {
+                    if (args[7].asInt()) |v| out.transform = @intCast(@max(v, 0));
+                }
+            },
+            protocol.wl_output.Event.name => {
+                if (args.len >= 1) {
+                    if (args[0].asString()) |s| out.setName(s);
+                }
+            },
+            protocol.wl_output.Event.description => {
+                if (args.len >= 1) {
+                    if (args[0].asString()) |s| out.setDescription(s);
+                }
+            },
+            else => {},
         }
     }
 
     fn onXdgOutput(self: *Client, out: *Output, opcode: u16, args: []const wire.Value) void {
         _ = self;
-        if (opcode == protocol.zxdg_output_v1.Event.logical_position) {
-            if (args.len >= 2) {
-                out.logical_x = args[0].int;
-                out.logical_y = args[1].int;
-            }
-        } else if (opcode == protocol.zxdg_output_v1.Event.logical_size) {
-            if (args.len >= 2) {
-                out.logical_w = args[0].int;
-                out.logical_h = args[1].int;
-            }
-        } else if (opcode == protocol.zxdg_output_v1.Event.name) {
-            if (args.len >= 1 and args[0] == .string) {
-                if (args[0].string) |s| out.setName(s);
-            }
-        } else if (opcode == protocol.zxdg_output_v1.Event.description) {
-            if (args.len >= 1 and args[0] == .string) {
-                if (args[0].string) |s| out.setDescription(s);
-            }
-        } else if (opcode == protocol.zxdg_output_v1.Event.done) {
-            out.described = true;
+        switch (opcode) {
+            protocol.zxdg_output_v1.Event.logical_position => {
+                if (args.len >= 2) {
+                    if (args[0].asInt()) |v| out.logical_x = v;
+                    if (args[1].asInt()) |v| out.logical_y = v;
+                }
+            },
+            protocol.zxdg_output_v1.Event.logical_size => {
+                if (args.len >= 2) {
+                    if (args[0].asInt()) |v| out.logical_w = v;
+                    if (args[1].asInt()) |v| out.logical_h = v;
+                }
+            },
+            protocol.zxdg_output_v1.Event.name => {
+                if (args.len >= 1) {
+                    if (args[0].asString()) |s| out.setName(s);
+                }
+            },
+            protocol.zxdg_output_v1.Event.description => {
+                if (args.len >= 1) {
+                    if (args[0].asString()) |s| out.setDescription(s);
+                }
+            },
+            protocol.zxdg_output_v1.Event.done => out.described = true,
+            else => {},
         }
     }
 };
@@ -409,8 +428,9 @@ const ProbeCtx = struct {
         if (proxy.iface != &protocol.wl_registry.iface) return;
         if (opcode != protocol.wl_registry.Event.global) return;
         if (args.len < 3) return;
-        const iface = args[1].string orelse return;
+        const iface = args[1].asString() orelse return;
+        const version = args[2].asUint() orelse return;
         const copy = self.a.dupe(u8, iface) catch return;
-        self.globals.append(self.a, .{ .interface = copy, .version = args[2].uint }) catch {};
+        self.globals.append(self.a, .{ .interface = copy, .version = version }) catch {};
     }
 };

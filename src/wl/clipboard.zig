@@ -76,13 +76,13 @@ fn onEvent(ctx: ?*anyopaque, proxy: @import("../wl/wire.zig").Proxy, opcode: u16
 
     if (opcode == protocol.wl_data_source.Event.send) {
         if (args.len < 2) return;
-        const mime = args[0].string orelse "";
+        const mime = args[0].asString() orelse "";
+        const maybe_fd = args[1].asFd();
         if (!std.mem.eql(u8, mime, "image/png")) {
-            if (args[1] == .fd) csys.close(args[1].fd);
+            if (maybe_fd) |fd| csys.close(fd);
             return;
         }
-        if (args[1] != .fd) return;
-        const fd = args[1].fd;
+        const fd = maybe_fd orelse return;
         csys.writeFd(fd, st.png) catch {};
         csys.close(fd);
         st.sends += 1;

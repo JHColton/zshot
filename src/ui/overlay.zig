@@ -712,7 +712,9 @@ fn userEvent(ctx: ?*anyopaque, proxy: wire.Proxy, opcode: u16, args: []const wir
     } else if (proxy.iface == &protocol.xdg_surface.iface) {
         const ov = overlayByXdgSurface(app, proxy.id) orelse return;
         if (opcode == protocol.xdg_surface.Event.configure) {
-            if (args.len >= 1 and args[0] == .uint) ov.config_serial = args[0].uint;
+            if (args.len >= 1) {
+                if (args[0].asUint()) |serial| ov.config_serial = serial;
+            }
             ov.configured_surface = true;
             app.req(ov.xdg_surface, &protocol.xdg_surface.iface, protocol.xdg_surface.Request.ack_configure, &.{
                 .{ .uint = ov.config_serial },
@@ -722,8 +724,12 @@ fn userEvent(ctx: ?*anyopaque, proxy: wire.Proxy, opcode: u16, args: []const wir
         const ov = overlayByToplevel(app, proxy.id) orelse return;
         if (opcode == protocol.xdg_toplevel.Event.configure) {
             if (args.len >= 2) {
-                if (args[0] == .int and args[0].int > 0) ov.pending_w = args[0].int;
-                if (args[1] == .int and args[1].int > 0) ov.pending_h = args[1].int;
+                if (args[0].asInt()) |w| {
+                    if (w > 0) ov.pending_w = w;
+                }
+                if (args[1].asInt()) |h| {
+                    if (h > 0) ov.pending_h = h;
+                }
             }
             ov.configured_toplevel = true;
         } else if (opcode == protocol.xdg_toplevel.Event.close) {
@@ -743,17 +749,18 @@ fn userEvent(ctx: ?*anyopaque, proxy: wire.Proxy, opcode: u16, args: []const wir
 fn onPointer(app: *App, opcode: u16, args: []const wire.Value) void {
     if (opcode == protocol.wl_pointer.Event.enter) {
         if (args.len >= 4) {
-            app.pointer.serial = args[0].uint;
-            app.last_serial = args[0].uint;
-            app.pointer.surface = args[1].object;
-            app.pointer.x = fixedToInt(args[2].fixed);
-            app.pointer.y = fixedToInt(args[3].fixed);
+            const serial = args[0].asUint() orelse return;
+            app.pointer.serial = serial;
+            app.last_serial = serial;
+            app.pointer.surface = args[1].asObject();
+            app.pointer.x = fixedToInt(args[2].asFixed() orelse return);
+            app.pointer.y = fixedToInt(args[3].asFixed() orelse return);
             setCursor(app);
         }
     } else if (opcode == protocol.wl_pointer.Event.motion) {
         if (args.len >= 3) {
-            const nx = fixedToInt(args[1].fixed);
-            const ny = fixedToInt(args[2].fixed);
+            const nx = fixedToInt(args[1].asFixed() orelse return);
+            const ny = fixedToInt(args[2].asFixed() orelse return);
             const ov = app.drag orelse {
                 app.pointer.x = nx;
                 app.pointer.y = ny;
@@ -766,9 +773,9 @@ fn onPointer(app: *App, opcode: u16, args: []const wire.Value) void {
         }
     } else if (opcode == protocol.wl_pointer.Event.button) {
         if (args.len >= 4) {
-            const serial = args[0].uint;
-            const button = args[2].uint;
-            const state = args[3].uint;
+            const serial = args[0].asUint() orelse return;
+            const button = args[2].asUint() orelse return;
+            const state = args[3].asUint() orelse return;
             app.pointer.serial = serial;
             app.last_serial = serial;
             if (button == 272 and state == 1) {
@@ -818,19 +825,23 @@ fn onKeyboard(app: *App, opcode: u16, args: []const wire.Value) void {
     if (opcode == protocol.wl_keyboard.Event.keymap) {
         // The keymap is an XKB file descriptor we do not need (we only use
         // layout-independent keys and modifier bits); close it.
-        if (args.len >= 2 and args[1] == .fd) csys.close(args[1].fd);
+        if (args.len >= 2) {
+            if (args[1].asFd()) |fd| csys.close(fd);
+        }
     } else if (opcode == protocol.wl_keyboard.Event.enter) {
         if (args.len >= 1) {
-            app.keyboard.serial = args[0].uint;
-            app.last_serial = args[0].uint;
+            if (args[0].asUint()) |serial| {
+                app.keyboard.serial = serial;
+                app.last_serial = serial;
+            }
         }
-        app.keyboard.focus = if (args.len >= 2) args[1].object else null;
+        app.keyboard.focus = if (args.len >= 2) args[1].asObject() else null;
     } else if (opcode == protocol.wl_keyboard.Event.leave) {
         app.keyboard.focus = null;
     } else if (opcode == protocol.wl_keyboard.Event.key) {
         if (args.len >= 4) {
-            const key = args[2].uint;
-            const state = args[3].uint;
+            const key = args[2].asUint() orelse return;
+            const state = args[3].asUint() orelse return;
             if (state == 1) {
                 if (key == 1) { // Escape
                     app.cancelled = true;
@@ -838,14 +849,20 @@ fn onKeyboard(app: *App, opcode: u16, args: []const wire.Value) void {
                     if (app.drag != null) finishDrag(app);
                 }
             }
-            app.keyboard.serial = args[0].uint;
-            app.last_serial = args[0].uint;
+            if (args[0].asUint()) |serial| {
+                app.keyboard.serial = serial;
+                app.last_serial = serial;
+            }
         }
     } else if (opcode == protocol.wl_keyboard.Event.modifiers) {
-        if (args.len >= 2 and args[1] == .uint) app.keyboard.mods = args[1].uint;
+        if (args.len >= 2) {
+            if (args[1].asUint()) |mods| app.keyboard.mods = mods;
+        }
         if (args.len >= 1) {
-            app.keyboard.serial = args[0].uint;
-            app.last_serial = args[0].uint;
+            if (args[0].asUint()) |serial| {
+                app.keyboard.serial = serial;
+                app.last_serial = serial;
+            }
         }
     }
 }
