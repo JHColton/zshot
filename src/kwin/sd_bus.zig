@@ -309,38 +309,55 @@ pub const SdBus = struct {
             const key_name = if (key) |k| std.mem.span(k) else "";
             if (log.verbose) log.debug("reply entry '{s}'", .{key_name});
 
-            var t: c_char = 0;
+            // For the dict entry's value, peek_type reports type 'v'
+            // (variant); the contained signature is in `contents`.
+            var vtype: c_char = 0;
             var contents: ?[*:0]const u8 = null;
-            const peek = self.peek_type(m, &t, &contents);
-            if (peek <= 0) return bus.Error.UnexpectedReply;
+            const peek = self.peek_type(m, &vtype, &contents);
+            if (peek <= 0 or vtype != 'v') {
+                log.err("reply entry '{s}': expected variant, got type '{c}'", .{
+                    key_name, if (peek > 0) @as(u8, @bitCast(vtype)) else '?',
+                });
+                return bus.Error.UnexpectedReply;
+            }
+            const contents_sig = if (contents) |p| std.mem.span(p) else "";
+            if (contents_sig.len == 0) return bus.Error.UnexpectedReply;
+            const value_type = contents_sig[0];
+
             try check(self.enter_container(m, 'v', contents), "enter reply variant");
 
-            if (t == 'u') {
+            if (value_type == 'u') {
                 var v: u32 = 0;
                 try check(self.read_basic(m, 'u', @ptrCast(&v)), "read reply uint");
                 if (std.mem.eql(u8, key_name, "width")) out.width = v;
                 if (std.mem.eql(u8, key_name, "height")) out.height = v;
                 if (std.mem.eql(u8, key_name, "stride")) out.stride = v;
                 if (std.mem.eql(u8, key_name, "format")) out.format = v;
-            } else if (t == 'd') {
+            } else if (value_type == 'd') {
                 var v: f64 = 0;
                 try check(self.read_basic(m, 'd', @ptrCast(&v)), "read reply double");
                 if (std.mem.eql(u8, key_name, "scale")) out.scale = v;
-            } else if (t == 's') {
+            } else if (value_type == 's') {
                 var v: ?[*:0]const u8 = null;
                 try check(self.read_basic(m, 's', @ptrCast(&v)), "read reply string");
                 if (std.mem.eql(u8, key_name, "screen")) {
                     if (v) |sv| out.setScreen(std.mem.span(sv));
                 }
-            } else if (t == 'b') {
+            } else if (value_type == 'b') {
                 var v: c_int = 0;
                 try check(self.read_basic(m, 'b', @ptrCast(&v)), "read reply bool");
             } else if (log.verbose) {
-                log.debug("ignoring reply entry '{s}' of type '{c}'", .{ key_name, @as(u8, @bitCast(t)) });
+                log.debug("ignoring reply entry '{s}' of type '{s}'", .{ key_name, contents_sig });
             }
 
-            _ = self.exit_container(m); // variant
-            _ = self.exit_container(m); // dict entry
+            const ex_variant = self.exit_container(m);
+            const ex_entry = self.exit_container(m);
+            if (ex_variant < 0 or ex_entry < 0) {
+                log.err("reply entry '{s}': exit variant={d} entry={d} (type '{s}')", .{
+                    key_name, ex_variant, ex_entry, contents_sig,
+                });
+                return bus.Error.UnexpectedReply;
+            }
             entries += 1;
         }
         if (entries == 0) log.err("reply dict had no entries", .{});
