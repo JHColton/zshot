@@ -244,7 +244,8 @@ pub fn encodeMessage(
                 if (x == null) {
                     try appendU32(out, a, 0);
                 } else {
-                    try appendU32(out, a, @intCast(x.?.len));
+                    // Wayland string length includes the terminating NUL.
+                    try appendU32(out, a, @intCast(x.?.len + 1));
                     try out.appendSlice(a, x.?);
                     try out.append(a, 0);
                     while ((out.items.len - start) % 4 != 0) try out.append(a, 0);
@@ -498,9 +499,12 @@ pub const Connection = struct {
                     if (len == 0) {
                         values[i] = .{ .string = null };
                     } else {
-                        if (off + len + 1 > payload.len) return Error.InvalidMessage;
-                        values[i] = .{ .string = payload[off .. off + len] };
-                        off += pad4(len + 1);
+                        // `len` includes the terminating NUL byte; the padded
+                        // size is round_up(len, 4) (libwayland div_roundup).
+                        if (off + len > payload.len) return Error.InvalidMessage;
+                        if (payload[off + len - 1] != 0) return Error.InvalidMessage;
+                        values[i] = .{ .string = payload[off .. off + len - 1] };
+                        off += pad4(len);
                     }
                 },
                 .array => {

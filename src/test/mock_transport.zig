@@ -35,6 +35,11 @@ pub const MockTransport = struct {
         };
     }
 
+    /// Push already-encoded wire bytes (used for spec-golden tests).
+    pub fn pushRaw(self: *MockTransport, bytes: []const u8) !void {
+        try self.to_client.appendSlice(self.a, bytes);
+    }
+
     pub fn pushEvent(
         self: *MockTransport,
         object_id: u32,

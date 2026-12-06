@@ -203,17 +203,73 @@ test "string arguments are padded and NUL terminated" {
     try std.testing.expectEqual(@as(usize, 12 + 32), b.len);
     const m = b[12..];
 
-    // header: 8, name: 4, string: 4 + 7 (incl NUL), pad 1, version: 4, new_id: 4
+    // header: 8, name: 4, string len (incl NUL) + data: 4 + 8, version: 4, new_id: 4
     try std.testing.expectEqual(@as(usize, 32), m.len);
     try std.testing.expectEqual(@as(usize, 32), rd16(m[4..]));
     try std.testing.expectEqual(@as(u16, 0), rd16(m[6..]));
     try std.testing.expectEqual(@as(u32, 7), rd32(m[8..]));
-    try std.testing.expectEqual(@as(u32, 6), rd32(m[12..]));
+    try std.testing.expectEqual(@as(u32, 7), rd32(m[12..])); // "wl_shm" + NUL
     try std.testing.expectEqualStrings("wl_shm", m[16..22]);
     try std.testing.expectEqual(@as(u8, 0), m[22]);
     try std.testing.expectEqual(@as(u8, 0), m[23]);
     try std.testing.expectEqual(@as(u32, 1), rd32(m[24..]));
     try std.testing.expectEqual(@as(u32, 3), rd32(m[28..]));
+}
+
+test "string length includes the NUL (4-byte boundary case)" {
+    const a = std.testing.allocator;
+    var mock = MockTransport.init(a);
+    defer mock.deinit();
+    var rec = Recorder{ .a = a };
+    defer rec.deinit();
+
+    var conn = try wire.Connection.init(a, mock.transport(), &rec, Recorder.event);
+    defer conn.deinit();
+
+    const reg = try conn.getRegistry();
+    _ = try conn.bind(reg, 7, &protocol.wl_seat.iface, 5);
+    const b = conn.out.items;
+    const m = b[12..];
+
+    // "wl_seat" is 7 chars; the length field must be 8 (including NUL),
+    // and the 8-byte data block needs no extra padding.
+    try std.testing.expectEqual(@as(usize, 32), m.len);
+    try std.testing.expectEqual(@as(u32, 8), rd32(m[12..]));
+    try std.testing.expectEqualStrings("wl_seat", m[16..23]);
+    try std.testing.expectEqual(@as(u8, 0), m[23]);
+    try std.testing.expectEqual(@as(u32, 5), rd32(m[24..]));
+}
+
+test "decode spec-golden registry global (length incl NUL)" {
+    const a = std.testing.allocator;
+    var mock = MockTransport.init(a);
+    defer mock.deinit();
+    var rec = Recorder{ .a = a };
+    defer rec.deinit();
+
+    var conn = try wire.Connection.init(a, mock.transport(), &rec, Recorder.event);
+    defer conn.deinit();
+    try conn.register(2, &protocol.wl_registry.iface, null);
+
+    // Hand-encoded per the Wayland spec:
+    // object 2, size 28, opcode 0 (global), name 5,
+    // string length 8 (incl NUL), "wl_seat\0", version 6.
+    var msg: [28]u8 = undefined;
+    std.mem.writeInt(u32, msg[0..4], 2, .little);
+    std.mem.writeInt(u16, msg[4..6], 28, .little);
+    std.mem.writeInt(u16, msg[6..8], 0, .little);
+    std.mem.writeInt(u32, msg[8..12], 5, .little);
+    std.mem.writeInt(u32, msg[12..16], 8, .little);
+    @memcpy(msg[16..23], "wl_seat");
+    msg[23] = 0;
+    std.mem.writeInt(u32, msg[24..28], 6, .little);
+
+    try mock.pushRaw(&msg);
+    _ = try conn.pumpOnce(0);
+    try std.testing.expectEqual(@as(usize, 1), rec.count);
+    try std.testing.expectEqualStrings("wl_seat", rec.strings.items[0]);
+    try std.testing.expectEqual(@as(u32, 5), rec.uints.items[0]);
+    try std.testing.expectEqual(@as(u32, 6), rec.uints.items[1]);
 }
 
 test "socketpair fd passing" {
