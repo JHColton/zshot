@@ -50,7 +50,7 @@ fn syncResponder(ctx: *MockTransport) void {
     const data = ctx.to_server.items;
     if (data.len != 12) return;
     if (rd32(data[0..]) != 1) return;
-    const opcode = rd16(data[6..]);
+    const opcode = rd16(data[4..]);
     if (opcode != protocol.wl_display.Request.sync) return;
     const cb = rd32(data[8..]);
     ctx.pushEvent(cb, protocol.wl_callback.Event.done, &.{}, &.{}) catch unreachable;
@@ -73,8 +73,8 @@ test "getRegistry encodes wl_display.get_registry" {
     const b = mock.to_server.items;
     try std.testing.expectEqual(@as(usize, 12), b.len);
     try std.testing.expectEqual(@as(u32, 1), rd32(b[0..]));
-    try std.testing.expectEqual(@as(u16, 12), rd16(b[4..]));
-    try std.testing.expectEqual(@as(u16, 1), rd16(b[6..]));
+    try std.testing.expectEqual(@as(u16, 1), rd16(b[4..])); // opcode
+    try std.testing.expectEqual(@as(u16, 12), rd16(b[6..])); // size
     try std.testing.expectEqual(@as(u32, 2), rd32(b[8..]));
 }
 
@@ -205,8 +205,8 @@ test "string arguments are padded and NUL terminated" {
 
     // header: 8, name: 4, string len (incl NUL) + data: 4 + 8, version: 4, new_id: 4
     try std.testing.expectEqual(@as(usize, 32), m.len);
-    try std.testing.expectEqual(@as(usize, 32), rd16(m[4..]));
-    try std.testing.expectEqual(@as(u16, 0), rd16(m[6..]));
+    try std.testing.expectEqual(@as(u16, 0), rd16(m[4..])); // opcode
+    try std.testing.expectEqual(@as(usize, 32), rd16(m[6..])); // size
     try std.testing.expectEqual(@as(u32, 7), rd32(m[8..]));
     try std.testing.expectEqual(@as(u32, 7), rd32(m[12..])); // "wl_shm" + NUL
     try std.testing.expectEqualStrings("wl_shm", m[16..22]);
@@ -256,8 +256,8 @@ test "decode spec-golden registry global (length incl NUL)" {
     // string length 8 (incl NUL), "wl_seat\0", version 6.
     var msg: [28]u8 = undefined;
     std.mem.writeInt(u32, msg[0..4], 2, .little);
-    std.mem.writeInt(u16, msg[4..6], 28, .little);
-    std.mem.writeInt(u16, msg[6..8], 0, .little);
+    std.mem.writeInt(u16, msg[4..6], 0, .little); // opcode: global
+    std.mem.writeInt(u16, msg[6..8], 28, .little); // size
     std.mem.writeInt(u32, msg[8..12], 5, .little);
     std.mem.writeInt(u32, msg[12..16], 8, .little);
     @memcpy(msg[16..23], "wl_seat");
@@ -270,6 +270,57 @@ test "decode spec-golden registry global (length incl NUL)" {
     try std.testing.expectEqualStrings("wl_seat", rec.strings.items[0]);
     try std.testing.expectEqual(@as(u32, 5), rec.uints.items[0]);
     try std.testing.expectEqual(@as(u32, 6), rec.uints.items[1]);
+}
+
+test "fd arguments consume no payload word on encode" {
+    const a = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    var fds: std.ArrayList(csys.fd_t) = .empty;
+    defer fds.deinit(a);
+
+    const iface = &protocol.wl_shm.iface;
+    const opcode = protocol.wl_shm.Request.create_pool;
+    try wire.encodeMessage(a, &out, &fds, 5, opcode, iface.requests[opcode].args, &.{
+        .{ .new_id = 6 },
+        .{ .fd = 42 },
+        .{ .int = 4096 },
+    });
+
+    // header 8 + new_id 4 + size 4; the fd itself is only in the fd queue.
+    try std.testing.expectEqual(@as(usize, 16), out.items.len);
+    try std.testing.expectEqual(@as(u16, 16), rd16(out.items[6..]));
+    try std.testing.expectEqual(@as(u32, 6), rd32(out.items[8..]));
+    try std.testing.expectEqual(@as(u32, 4096), rd32(out.items[12..]));
+    try std.testing.expectEqual(@as(usize, 1), fds.items.len);
+    try std.testing.expectEqual(@as(csys.fd_t, 42), fds.items[0]);
+}
+
+test "spec-golden keyboard keymap carries its fd out-of-band" {
+    const a = std.testing.allocator;
+    var mock = MockTransport.init(a);
+    defer mock.deinit();
+    var rec = Recorder{ .a = a };
+    defer rec.deinit();
+
+    var conn = try wire.Connection.init(a, mock.transport(), &rec, Recorder.event);
+    defer conn.deinit();
+    try conn.register(7, &protocol.wl_keyboard.iface, null);
+
+    // object 7, opcode 0 (keymap), size 16, payload: format=1, size=1234.
+    var msg: [16]u8 = undefined;
+    std.mem.writeInt(u32, msg[0..4], 7, .little);
+    std.mem.writeInt(u16, msg[4..6], 0, .little);
+    std.mem.writeInt(u16, msg[6..8], 16, .little);
+    std.mem.writeInt(u32, msg[8..12], 1, .little);
+    std.mem.writeInt(u32, msg[12..16], 1234, .little);
+
+    try mock.pushRawWithFds(&msg, &.{42});
+    _ = try conn.pumpOnce(0);
+    try std.testing.expectEqual(@as(usize, 1), rec.fds.items.len);
+    try std.testing.expectEqual(@as(csys.fd_t, 42), rec.fds.items[0]);
+    try std.testing.expectEqual(@as(u32, 1), rec.uints.items[0]);
+    try std.testing.expectEqual(@as(u32, 1234), rec.uints.items[1]);
 }
 
 test "socketpair fd passing" {

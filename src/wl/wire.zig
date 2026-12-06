@@ -226,8 +226,10 @@ pub fn encodeMessage(
 
     const start = out.items.len;
     try appendU32(out, a, object_id);
-    try appendU16(out, a, 0); // size placeholder
+    // The second header word is (size << 16) | opcode: the opcode comes first
+    // in little-endian byte order, then the size.
     try appendU16(out, a, opcode);
+    try appendU16(out, a, 0); // size placeholder
 
     for (params, args) |p, v| {
         if (!kindMatches(p.kind, v)) return Error.InvalidArgKind;
@@ -257,16 +259,16 @@ pub fn encodeMessage(
                 while ((out.items.len - start) % 4 != 0) try out.append(a, 0);
             },
             .fd => |x| {
-                const idx: u32 = @intCast(fds.items.len);
+                // File descriptors are not part of the message payload; they
+                // are passed out-of-band via SCM_RIGHTS and consumed in order.
                 try fds.append(a, x);
-                try appendU32(out, a, idx);
             },
         }
     }
 
     const size = out.items.len - start;
     if (size > std.math.maxInt(u16)) return Error.InvalidMessage;
-    std.mem.writeInt(u16, out.items[start + 4 ..][0..2], @intCast(size), .little);
+    std.mem.writeInt(u16, out.items[start + 6 ..][0..2], @intCast(size), .little);
 }
 
 pub const Connection = struct {
@@ -516,8 +518,7 @@ pub const Connection = struct {
                     off += pad4(len);
                 },
                 .fd => {
-                    if (off + 4 > payload.len) return Error.InvalidMessage;
-                    off += 4;
+                    // No payload word: the fd comes from the SCM_RIGHTS queue.
                     values[i] = .{ .fd = try self.nextFd() };
                 },
             }
@@ -528,7 +529,7 @@ pub const Connection = struct {
     fn handleMessage(self: *Connection, raw: []const u8) !void {
         if (raw.len < 8) return Error.InvalidMessage;
         const object_id = readU32(raw[0..]);
-        const opcode = readU16(raw[6..]);
+        const opcode = readU16(raw[4..]);
         const payload = raw[8..];
 
         const proxy = self.findProxy(object_id) orelse return Error.UnknownObject;
@@ -566,7 +567,7 @@ pub const Connection = struct {
 
     fn parseAvailable(self: *Connection) !void {
         while (self.in_end - self.in_start >= 8) {
-            const size: usize = readU16(self.in_buf[self.in_start + 4 ..]);
+            const size: usize = readU16(self.in_buf[self.in_start + 6 ..]);
             if (size < 8) return Error.InvalidMessage;
             if (self.in_end - self.in_start < size) break;
             const raw = self.in_buf[self.in_start .. self.in_start + size];

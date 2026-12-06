@@ -40,6 +40,11 @@ pub const MockTransport = struct {
         try self.to_client.appendSlice(self.a, bytes);
     }
 
+    pub fn pushRawWithFds(self: *MockTransport, bytes: []const u8, fds: []const csys.fd_t) !void {
+        try self.to_client.appendSlice(self.a, bytes);
+        try self.to_client_fds.appendSlice(self.a, fds);
+    }
+
     pub fn pushEvent(
         self: *MockTransport,
         object_id: u32,
