@@ -134,6 +134,8 @@ pub const App = struct {
     cancelled: bool = false,
     fatal: ?anyerror = null,
     started_ms: i64 = 0,
+    pending_refresh: bool = false,
+    last_refresh_ms: i64 = 0,
 
     const solid_dim = 0;
     const solid_border = 1;
@@ -697,13 +699,26 @@ fn setCursor(app: *App) void {
     });
 }
 
+const REFRESH_INTERVAL_MS: i64 = 16;
+
 pub fn run(app: *App) !void {
     while (app.result == null and !app.cancelled) {
         if (app.fatal) |e| return e;
-        _ = app.client.pump(500) catch |e| {
+        // While a refresh is due, wake up at display cadence so the latest
+        // pointer position is drawn even if no further events arrive.
+        const timeout: i32 = if (app.pending_refresh) @intCast(REFRESH_INTERVAL_MS) else 500;
+        _ = app.client.pump(timeout) catch |e| {
             if (e == error.ConnClosed) return error.ConnClosed;
             return e;
         };
+        if (app.pending_refresh) {
+            const now = csys.nowMs();
+            if (now - app.last_refresh_ms >= REFRESH_INTERVAL_MS) {
+                app.pending_refresh = false;
+                app.last_refresh_ms = now;
+                refresh(app);
+            }
+        }
         for (app.overlays.items) |ov| {
             if (ov.output.removed) {
                 app.cancelled = true;
@@ -799,7 +814,7 @@ fn onPointer(app: *App, opcode: u16, args: []const wire.Value) void {
             const p = selection.clampPoint(nx, ny, ov.logical_w, ov.logical_h);
             app.pointer.x = p.x;
             app.pointer.y = p.y;
-            refresh(app);
+            app.pending_refresh = true;
         }
     } else if (opcode == protocol.wl_pointer.Event.button) {
         if (args.len >= 4) {
@@ -818,7 +833,7 @@ fn onPointer(app: *App, opcode: u16, args: []const wire.Value) void {
                 app.prev_ptr = .{ .x = app.pointer.x, .y = app.pointer.y };
                 app.pointer.down = true;
                 setCursor(app);
-                refresh(app);
+                app.pending_refresh = true;
             } else if (button == 272 and state == 0) {
                 if (app.drag != null) finishDrag(app);
             } else if (button == 273 and state == 1) {
