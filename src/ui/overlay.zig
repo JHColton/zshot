@@ -1,10 +1,13 @@
 //! Frozen drag-to-capture overlay for KDE Wayland.
 //!
-//! One fullscreen xdg_toplevel is mapped per output, showing the captured
-//! frame. The parent surface carries the frozen image; child subsurfaces draw
-//! the dim layer, the undimmed selection (a wp_viewport crop of the same
-//! buffer), borders, crosshair and size badge. Moving the selection only
-//! changes viewport rectangles and subsurface positions, never pixel data.
+//! One fullscreen xdg_toplevel is mapped per output. The parent surface carries
+//! the frozen frame; a single ARGB canvas above it dims everything outside the
+//! selection and leaves a transparent hole inside it, and draws the border and
+//! crosshair. A badge subsurface shows the pixel size.
+//!
+//! Updates repaint only the symmetric difference between the old and new
+//! selection plus the old/new chrome bands, so cost follows pointer movement
+//! rather than selection area.
 
 const std = @import("std");
 const csys = @import("../csys.zig");
@@ -130,7 +133,6 @@ pub const App = struct {
     cfg: Config,
     overlays: std.ArrayList(*Overlay) = .empty,
     frames: std.ArrayList(*screenshooter.Frame) = .empty,
-    solid: *shm.SolidPool = undefined,
 
     pointer: Pointer = .{},
     keyboard: Keyboard = .{},
@@ -146,10 +148,6 @@ pub const App = struct {
     fatal: ?anyerror = null,
     started_ms: i64 = 0,
     pending_refresh: bool = false,
-
-    const solid_dim = 0;
-    const solid_border = 1;
-    const solid_cross = 2;
 
     pub fn deinit(self: *App) void {
         self.client.setUserHook(null, null);
@@ -167,8 +165,6 @@ pub const App = struct {
             self.a.destroy(f);
         }
         self.frames.deinit(self.a);
-        self.solid.deinit();
-        self.a.destroy(self.solid);
     }
 
     fn req(self: *App, id: u32, iface: *const protocol.Interface, opcode: u16, args: []const wire.Value) void {
@@ -203,17 +199,6 @@ pub fn start(
     // pointer/keyboard (and cursor-shape device) exist before we need input.
     client.refreshSeat() catch {};
     app.cursor_device = client.cursor_shape_device_id;
-
-    const dim_alpha: u8 = if (cfg.dim)
-        @intFromFloat(std.math.clamp(cfg.dim_opacity, 0.0, 1.0) * 255.0)
-    else
-        0;
-    app.solid = try shm.createSolidPool(a, client, .{
-        .{ .b = 0, .g = 0, .r = 0, .a = dim_alpha },
-        .{ .b = 255, .g = 255, .r = 255, .a = 255 },
-        .{ .b = 160, .g = 160, .r = 160, .a = 160 },
-        .{ .b = 0, .g = 0, .r = 0, .a = 0 },
-    });
 
     // Freeze first: capture every output before any overlay exists.
     for (client.outputs.items) |o| {

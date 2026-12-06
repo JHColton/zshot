@@ -76,7 +76,7 @@ fn captureImpl(
         log.err("unsupported KWin image format {d}", .{reply.format});
         return Error.CaptureFailed;
     };
-    log.info("KWin frame: {d}x{d} stride={d} format={d} bpp={d} scale={d:.2}", .{
+    log.debug("KWin frame: {d}x{d} stride={d} format={d} bpp={d} scale={d:.2}", .{
         reply.width, reply.height, reply.stride, reply.format, bpp, reply.scale,
     });
     if (reply.stride < reply.width * bpp) {

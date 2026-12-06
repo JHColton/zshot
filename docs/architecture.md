@@ -9,18 +9,56 @@ hotkey
   │     D-Bus call returns { width, height, stride, format, scale, screen }
   │     pixels are drained from a pipe into a memfd (wl_shm)
   ├─ one fullscreen xdg_toplevel per output (set_fullscreen(output))
-  │     parent surface  = frozen frame (wp_viewport: full buffer → logical size)
-  │     child subsurfaces:
-  │        dim (1×1 scaled)                 outside the selection
-  │        selection (same memfd, cropped)  undimmed selection
-  │        borders / crosshair (1×1 scaled)
-  │        badge (8×8 bitmap font, ARGB)
+  │     parent surface = frozen frame (wp_viewport: full buffer → logical size)
+  │     canvas subsurface (full logical ARGB):
+  │        dim outside the selection
+  │        transparent hole inside the selection (reveals the parent)
+  │        border + crosshair drawn in the same surface
+  │     badge subsurface (8×8 bitmap font, ARGB)
   ├─ pointer drag → logical rect, clamped to the output
-  │     moving the selection only changes viewport source/dest + positions
+  │     update only the changed selection/chrome bands
   ├─ release → crop (device pixels) → PNG
   ├─ clipboard: wl_data_source (image/png) + fork; child serves after parent exit
   └─ save: atomic rename to <Pictures>/Screenshots
+        └─ unmap overlay → destroy → wl_display roundtrip → notify
 ```
+
+## Overlay composition and damage
+
+The frozen frame is uploaded **once**. The parent surface shows it at the
+output's logical size; it never moves or changes during the drag.
+
+A single ARGB canvas sits above the parent:
+
+- outside the selection it paints the dim color,
+- inside the selection it is fully transparent, so the frozen parent shows
+  through unchanged,
+- the selection border and crosshair are painted into the same canvas.
+
+There is no separate selection surface and no large `wp_viewport` crop to
+resample. When the selection changes, the client computes the **symmetric
+difference** between the old and new rectangles and repaints only those bands,
+plus the old/new border and crosshair bands. A frame that grows a large
+rectangle by one pixel touches one thin strip; cost follows pointer movement,
+not selection area. The badge is a separate small surface and is only
+repainted when its text/scale changes.
+
+### Frame pacing
+
+Each output has its own `wl_surface.frame` callback. Motion events set a dirty
+flag and keep only the latest pointer position; the next callback performs at
+most one refresh. A 60 Hz and a 75 Hz output therefore each update at their own
+refresh rate instead of fighting a shared timer. The parent gets a 1×1 damage
+anchor so its commit is presented and the callback fires; all meaningful damage
+comes from the canvas/badge children.
+
+### Teardown
+
+After saving/clipboard setup, the parent buffer is detached and committed to
+unmap the overlay first (so the frozen frame/dim never flashes while children
+disappear), then child subsurfaces and `wl_buffer`s are destroyed, the
+connection is flushed and roundtripped, and only then are pools freed or the
+process exits. Notifications are sent only after the overlay is gone.
 
 ## Modules
 
@@ -29,13 +67,13 @@ hotkey
 | `src/csys.zig` | libc/POSIX layer: sockets + SCM_RIGHTS, poll, memfd/mmap, pipes, fork/exec, files, time |
 | `src/wl/wire.zig` | Wayland wire protocol: framing, marshalling, fd passing, proxy registry, dispatch |
 | `src/wl/client.zig` | registry discovery, outputs + xdg-output, seat/pointer/keyboard, wm-base ping |
-| `src/wl/shm.zig` | memfd-backed wl_shm pools, buffers, solid-color pool |
+| `src/wl/shm.zig` | memfd-backed wl_shm pools and buffers |
 | `src/wl/clipboard.zig` | wl_data_source setup and the forked owner event loop |
 | `src/kwin/bus.zig` | backend interface for ScreenShot2 (mockable) |
 | `src/kwin/sd_bus.zig` | minimal sd-bus wrapper loaded with dlopen; message building/parsing |
-| `src/kwin/screenshooter.zig` | pipe capture, validation, frame ownership |
+| `src/kwin/screenshooter.zig` | pipe capture, stride/format validation, conversion to BGRA8 |
 | `src/kwin/setup.zig` | `.desktop` authorization installer |
-| `src/ui/overlay.zig` | overlay windows, chrome composition, selection state machine |
+| `src/ui/overlay.zig` | overlay windows, dim/hole canvas, chrome, selection state machine |
 | `src/ui/selection.zig` | drag normalization, clamping, logical→pixel mapping |
 | `src/ui/badge.zig`, `font.zig` | size readout with the public-domain 8×8 font |
 | `src/img/png.zig` | PNG encoder (std.compress.flate zlib) |
@@ -48,26 +86,34 @@ hotkey
 **No libwayland.** The wire format and protocol metadata are generated from
 vendored XML by a build-time Zig tool; the client implements framing, fd
 passing and dispatch itself. That keeps the binary free of Wayland/GTK/Qt
-dependencies and lets the marshalling be unit tested on macOS.
+dependencies and lets the marshalling be unit-tested on macOS.
 
 **sd-bus via dlopen.** Fedora KDE guarantees `libsystemd.so.0`. Loading it at
 runtime avoids a link-time Fedora sysroot when cross-compiling and avoids
 reimplementing D-Bus. The D-Bus backend is behind a small vtable, so capture
-logic is testable with a mock.
+logic is testable with a mock. The `a{sv}` reply is walked with explicit
+container enters (`a` → `e` → `v`) and values are read by the type reported for
+the variant contents.
 
 **Pipe drain without a thread.** KWin sends the method reply before its writer
 thread starts, so after `sd_bus_call` returns we simply read until
 `stride × height` bytes (or EOF/timeout). The writer unblocks as we drain.
 
-**Overlay composition.** The frozen frame lives once in a memfd. The parent
-surface displays it; the selection is a second wl_buffer over the same memory
-with a `wp_viewport` crop. Dim/borders/crosshair are 1×1 buffers stretched by
-the compositor. Dragging therefore performs no pixel copies or uploads.
+**Frame formats.** KWin reports Qt image formats. Formats 4/5/6 (32-bit
+RGB32/ARGB32) are used directly; 16/17/18 (RGBX8888/RGBA8888), 25/26/27
+(RGBX64/RGBA64), 13/29 (RGB888/BGR888) and 28 (Grayscale16) are converted to
+8-bit BGRA once after capture. Stride is validated against the real
+bytes-per-pixel, which matters on 10-bit outputs.
+
+**Hole-canvas overlay.** A static parent plus one dim/hole canvas keeps the
+selection visual identical while making drag updates proportional to movement,
+not area. This was the difference between a janky and a smooth 4K/60 Hz
+selection.
 
 **Clipboard ownership.** Wayland selections die with their client, so after
-`set_selection` zshot forks. The parent exits immediately (skipping cleanup so
-it never writes to the shared socket again); the child pumps the Wayland fd and
-answers `send` requests until the selection is replaced or a timeout fires.
+`set_selection` zshot forks. The parent exits immediately (it never writes to
+the shared socket again); the child pumps the Wayland fd and answers `send`
+requests until the selection is replaced or a timeout fires.
 
 ## Coordinate spaces
 
@@ -76,14 +122,16 @@ answers `send` requests until the selection is replaced or a timeout fires.
 - Selections are logical `Rect`s clamped to the output.
 - `mapToPixels` scales by `frame.width / logical_width` (and Y) and clamps to
   the frame, so saved images are always native device pixels.
-- Subsurface positions are logical; viewport sources are buffer pixels
-  (`buffer_scale = 1` everywhere).
+- The canvas and badge are logical-sized surfaces, 1:1 with surface
+  coordinates; the parent viewport maps the captured buffer to the logical
+  surface size.
 
 ## Testing strategy
 
-macOS: wire-format golden tests, protocol metadata checks, selection/crop math,
-PNG encode + in-process decode (plus a Pillow check during development), config
-and filename parsing, capture pipeline with a mock ScreenShot2 backend.
+macOS: wire-format golden tests (including spec-encoded message bytes), protocol
+metadata checks, selection/crop math, RGBX64/RGBX8888 conversion, PNG encode +
+in-process decode, config/filename parsing, capture pipeline with a mock
+ScreenShot2 backend.
 
 Fedora: `--selftest` (environment, protocols, D-Bus, real capture), `--demo`
 (overlay without capture), `--capture-file` (raw capture), then interactive

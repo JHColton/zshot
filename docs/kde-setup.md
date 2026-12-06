@@ -52,11 +52,14 @@ Without the desktop file, KWin returns
 
 ## Shortcut
 
-System Settings → Keyboard → Shortcuts → Custom → Edit… → New…:
+System Settings → Keyboard → Shortcuts → Custom → **Edit… → New…**:
 
 - Name: zshot
-- Command: the absolute path (e.g. `/home/you/.local/bin/zshot`)
+- Command: the absolute path printed by `zshot --setup`
+  (e.g. `/home/you/.local/bin/zshot`)
 - Trigger: e.g. `Meta+Shift+S`
+
+This is a real global shortcut, so it works without keeping a terminal open.
 
 Variants (each gets its own shortcut if you like):
 

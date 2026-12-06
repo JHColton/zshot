@@ -1,7 +1,9 @@
 # zshot on Fedora KDE — setup & verification
 
-This file is the checklist to run once on your Fedora 45 KDE (Plasma 6,
-Wayland) machine. Paste the output of the failing step when something breaks.
+This is the verification checklist used on Fedora 45 KDE (Plasma 6, Wayland).
+It is kept as a reference for re-testing after changes. The build has been
+verified end-to-end on real hardware, including a 4K/60 Hz 10-bit output at
+1.75× fractional scale and a 1080p/75 Hz output.
 
 ## 0. Get the binary
 
@@ -71,8 +73,9 @@ Then check a specific monitor:
 ```
 
 Expected: every monitor shows a synthetic gradient/checker "frozen" image,
-darkened outside your selection, crosshair cursor, live `W x H` badge. Drag
-around, then press Esc. Try on each monitor.
+darkened outside your selection, crosshair, live `W x H` badge, and a selection
+hole that reveals the undimmed frame. Large and small selections should track
+equally smoothly. Drag around, then press Esc. Try on each monitor.
 
 ## 5. Real overlay + copy
 
@@ -91,6 +94,7 @@ wl-paste --list-types
 ./zshot --save            # should write to ~/Pictures/Screenshots (or XDG Pictures)
 ls -l ~/Pictures/Screenshots/
 ./zshot --both            # copy + save
+# The "Saved …" notification should appear only after the overlay is gone.
 ```
 
 - Hold **Shift** while releasing the mouse: save.

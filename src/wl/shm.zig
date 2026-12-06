@@ -1,4 +1,4 @@
-//! wl_shm helpers: memfd-backed pools, buffers and a tiny solid-color pool.
+//! wl_shm helpers: memfd-backed pools and buffers.
 
 const std = @import("std");
 const csys = @import("../csys.zig");
@@ -70,37 +70,4 @@ pub fn createBuffer(
     }) catch return Error.PoolFailed;
     _ = a;
     return id;
-}
-
-/// Solid ARGB8888 color (premultiplied).
-pub const Color = struct { b: u8, g: u8, r: u8, a: u8 };
-
-pub const SolidPool = struct {
-    pool: *Pool,
-    pixels: [4]u32 = .{ 0, 0, 0, 0 },
-    buffers: [4]u32 = .{ 0, 0, 0, 0 },
-
-    pub fn deinit(self: *SolidPool) void {
-        self.pool.deinit();
-    }
-
-    pub fn buffer(self: *SolidPool, index: usize) u32 {
-        return self.buffers[index];
-    }
-};
-
-/// A pool holding four 1x1 ARGB8888 pixels, used for dim/border/crosshair.
-pub fn createSolidPool(a: std.mem.Allocator, c: *client.Client, colors: [4]Color) Error!*SolidPool {
-    const pool = try createPool(a, c, 16);
-    const self = try a.create(SolidPool);
-    self.* = .{ .pool = pool };
-    for (colors, 0..) |col, i| {
-        const off = i * 4;
-        pool.map[off + 0] = col.b;
-        pool.map[off + 1] = col.g;
-        pool.map[off + 2] = col.r;
-        pool.map[off + 3] = col.a;
-        self.buffers[i] = try createBuffer(a, c, pool.id, @intCast(off), 1, 1, 4, 0);
-    }
-    return self;
 }

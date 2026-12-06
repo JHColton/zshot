@@ -258,7 +258,7 @@ pub const SdBus = struct {
 
     fn parseReply(self: *SdBus, m: *anyopaque, out: *bus.Reply) bus.Error!void {
         const full_sig = if (self.get_signature(m, 1)) |p| std.mem.span(p) else "";
-        log.info("ScreenShot2 reply signature: '{s}'", .{full_sig});
+        log.debug("ScreenShot2 reply signature: '{s}'", .{full_sig});
 
         const array_rc = self.enter_container(m, 'a', "{sv}");
         if (array_rc < 0) {

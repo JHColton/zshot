@@ -9,10 +9,10 @@ region, release — the crop lands on your clipboard (or is saved, or both).
 hotkey → freeze all outputs → drag → release → copy / save / both
 ```
 
-Status: KDE fast path implemented end-to-end (KWin D-Bus capture, frozen
-overlay, region selection, PNG clipboard, atomic save, config/CLI). Verified on
-macOS for all logic, capture/overlay/clipboard are pending verification on a
-Fedora 45 KDE desktop — see [docs/fedora-testing.md](docs/fedora-testing.md).
+Status: fully working on Fedora 45 KDE Plasma 6 (Wayland), verified end-to-end
+on a mixed-HiDPI setup (4K 10-bit at 1.75× plus 1080p at 1×) with KWin 6.7.x.
+Capture, frozen overlay, selection, copy, save and notifications are verified on
+real hardware. Logic and wire protocol are unit-tested on macOS and Linux.
 
 ## Why KDE needs its own path
 
@@ -23,9 +23,13 @@ uses that (via `libsystemd`'s sd-bus loaded at runtime), then shows its own
 frozen fullscreen `xdg_toplevel` overlay per output. No portals, no PipeWire, no
 external screenshot tools.
 
-The frozen image is displayed by the compositor from shared memory; dragging
-only changes viewport rectangles and subsurface positions, so there are no
-pixel uploads while you select.
+The frozen frame is displayed once by the parent surface. A single ARGB canvas
+above it dims everything outside the selection and leaves a transparent hole
+inside, drawing the border and crosshair in the same surface. Each update
+repaints only the bands that changed between the old and new selection, so
+selection cost follows pointer movement rather than selection area. Frame
+callbacks pace each output independently (60 Hz and 75 Hz monitors do not fight
+over one timer).
 
 ## Requirements
 
@@ -66,7 +70,9 @@ moving or rebuilding the binary to a different path. If KWin still refuses,
 run `kbuildsycoca6` or log out and back in.
 
 Bind a shortcut: **System Settings → Keyboard → Shortcuts → Custom → New…**,
-command `~/.local/bin/zshot`.
+command `~/.local/bin/zshot` (or the absolute path printed by `--setup`).
+Re-run `--setup` after moving or rebuilding the binary, since KWin authorizes
+the `.desktop` Exec path, not the process name.
 
 ## Usage
 
@@ -80,7 +86,10 @@ zshot --demo               # overlay + selection with synthetic frames (no captu
 zshot --capture-file out.png
 zshot --selftest
 zshot --setup
+zshot --probe              # low-level Wayland/global diagnostics
 zshot --print-config
+zshot --no-notify          # suppress desktop notifications
+zshot --verbose            # debug logging (probe/selftest/overlay timing)
 ```
 
 During a drag: **Shift** = save, **Ctrl** = copy + save, **Esc** / right-click =
@@ -128,6 +137,9 @@ Shift/Ctrl modifiers.
   capture works, but a rectangle cannot span two outputs (v1).
 - **Clipboard owner is a forked child** (like `wl-copy`). It stays alive until
   the selection is replaced or ~5 minutes pass.
+- **10-bit/HDR outputs are converted to 8-bit sRGB for the PNG/clipboard.**
+  KWin's `RGBX8888`/`RGBX64` frames are normalized; color-management metadata
+  and HDR tone mapping are not preserved.
 - **Panels set to always-visible can remain above fullscreen windows** on some
   Plasma configurations.
 - No annotation/editor, upload, OCR, window capture, or Flatpak sandbox support.
@@ -145,6 +157,7 @@ Shift/Ctrl modifiers.
 | Overlay appears but keys don't work | the window needs focus; click the overlay once. Dragging still works |
 | Capture is black / stale | run `zshot --selftest` and report the output |
 | `no field named 'debug' in enum 'builtin.optimizemode'` | old checkout/Zig ≥0.16 required; `git pull` and use Zig 0.16+ |
+| Save notification tears/flickers | fixed in 0.1.19: notifications are sent only after the overlay unmaps; update, or use `--no-notify` |
 | Everything else | `zshot --verbose --selftest`, `zshot --demo` to isolate overlay vs capture |
 
 ## Development
