@@ -1,7 +1,7 @@
 //! Wayland wire protocol implementation (client side).
 //!
 //! Implements the framing/marshalling described by the Wayland protocol:
-//! `[object_id u32][size u16][opcode u16][args...]`, with strings/arrays padded
+//! `[object_id u32][opcode u16][size u16][args...]`, with strings/arrays padded
 //! to 4 bytes and file descriptors passed out-of-band via SCM_RIGHTS.
 //!
 //! The protocol interface metadata is generated from the vendored XML files
@@ -10,6 +10,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const csys = @import("../csys.zig");
+const log = @import("../log.zig");
 const protocol = @import("protocol");
 
 comptime {
@@ -280,8 +281,8 @@ pub fn encodeMessage(
 
     for (params, args, 0..) |p, v, i| {
         if (!kindMatches(p.kind, v)) {
-            log.err("wire: {s} request {d} arg {d}: expected {s}, got {s}", .{
-                iface.name, opcode, i, @tagName(p.kind), @tagName(v),
+            log.err("wire: request {d} arg {d}: expected {s}, got {s}", .{
+                opcode, i, @tagName(p.kind), @tagName(v),
             });
             return Error.InvalidArgKind;
         }
