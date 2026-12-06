@@ -96,6 +96,7 @@ const Overlay = struct {
     sel_rect: selection.Rect = .{},
     dragging: bool = false,
     built: bool = false,
+    pools_live: bool = false,
     frame_cb: ?u32 = null,
     badge_text: [64]u8 = undefined,
     badge_len: usize = 0,
@@ -151,14 +152,7 @@ pub const App = struct {
 
     pub fn deinit(self: *App) void {
         self.client.setUserHook(null, null);
-        for (self.overlays.items) |ov| {
-            teardownOverlay(self, ov);
-            if (ov.built) {
-                ov.badge_obj.deinit();
-                ov.canvas_pool.deinit();
-                ov.pool.deinit();
-            }
-        }
+        for (self.overlays.items) |ov| teardownOverlay(self, ov);
         self.overlays.deinit(self.a);
         for (self.frames.items) |f| {
             f.deinit();
@@ -387,6 +381,7 @@ fn buildChrome(app: *App, ov: *Overlay) !void {
 
     app.req(ov.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.commit, &.{});
     ov.built = true;
+    ov.pools_live = true;
     app.flush();
 }
 
@@ -829,6 +824,16 @@ pub fn teardown(app: *App) void {
     // Let the compositor process the unmaps/destroys before the caller frees
     // the shm pools or exits; otherwise a stale frame can linger briefly.
     app.client.roundtrip() catch {};
+    // Drop the pixel mappings before the caller saves/fork/exit. The clipboard
+    // owner otherwise inherits every overlay pool across fork.
+    for (app.overlays.items) |ov| {
+        if (ov.pools_live) {
+            ov.badge_obj.deinit();
+            ov.canvas_pool.deinit();
+            ov.pool.deinit();
+            ov.pools_live = false;
+        }
+    }
 }
 
 fn teardownOverlay(app: *App, ov: *Overlay) void {

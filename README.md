@@ -54,6 +54,26 @@ zig build -Dtarget=aarch64-linux-gnu.2.39 -Doptimize=ReleaseSafe
 The binary is a single dynamically linked executable (~0.5 MB stripped). It
 needs no libwayland, GTK, Qt, or PipeWire.
 
+## Memory
+
+Memory is dominated by frozen-frame copies, not by the selection. Rough numbers
+for the tested two-monitor setup (4K/10-bit at 1.75× + 1080p):
+
+| Phase | Approx. memory |
+| --- | --- |
+| 1080p only, overlay up | ~20–25 MiB RSS |
+| 4K only, overlay up | ~48–55 MiB RSS |
+| Both monitors, overlay up | ~65–75 MiB RSS (~58 MiB of shm buffers) |
+| Peak while freezing/copying frames | ~90–100 MiB |
+| Full-screen 4K PNG encode (brief) | +10–30 MiB |
+| Clipboard owner after release | ~10–20 MiB (overlay pools are released before fork) |
+
+The 4K frame is ~32 MiB at 4 B/px (`RGBX8888`); its logical-size canvas is
+~10 MiB. A 1080p frame and canvas are ~8 MiB each; the badge pool is 128 KiB.
+Selection size does not change overlay memory — only the final PNG size does.
+If KWin reports a 64-bit format (`RGBX64`, 8 B/px), the frame buffer doubles;
+zshot converts it to 8-bit BGRA once before creating the overlay.
+
 ## Install and authorize KWin
 
 KWin requires screenshot clients to be declared in a `.desktop` file:
