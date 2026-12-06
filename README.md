@@ -32,12 +32,12 @@ pixel uploads while you select.
 - Fedora 45 KDE Plasma 6 on Wayland (KWin 6.7.x expected; the API is stable
   since Plasma 6.0).
 - At runtime: glibc and `libsystemd.so.0` (both always present on Fedora KDE).
-- To build: Zig **0.17.1**.
+- To build: Zig **0.16.0** or **0.17.1** (both tested). Older versions are not supported.
 
 ## Build
 
 ```sh
-# On Fedora:
+# On Fedora (Zig 0.16.0 or 0.17.1):
 zig build -Doptimize=ReleaseSafe        # zig-out/bin/zshot
 
 # Cross-compile from macOS for Fedora x86_64:
@@ -143,6 +143,7 @@ Shift/Ctrl modifiers.
 | `WAYLAND_DISPLAY / XDG_RUNTIME_DIR are not set` | run inside the Plasma session, not a bare SSH shell |
 | Overlay appears but keys don't work | the window needs focus; click the overlay once. Dragging still works |
 | Capture is black / stale | run `zshot --selftest` and report the output |
+| `no field named 'debug' in enum 'builtin.optimizemode'` | old checkout/Zig ≥0.16 required; `git pull` and use Zig 0.16+ |
 | Everything else | `zshot --verbose --selftest`, `zshot --demo` to isolate overlay vs capture |
 
 ## Development

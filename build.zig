@@ -28,10 +28,10 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{ .default_target = default_target });
     const optimize = b.standardOptimizeOption(.{});
     // @tagName keeps this working across Zig versions where the enum was
-    // named OptimizeMode with capitalized variants (<=0.16) or Optimize with
+    // named OptimizeMode with capitalized variants (0.16) or Optimize with
     // lowercase variants (0.17+).
-    const strip = b.option(bool, "strip", "Strip debug symbols from the binary") orelse
-        !std.mem.eql(u8, @tagName(optimize), "debug");
+    const is_debug = std.ascii.eqlIgnoreCase(@tagName(optimize), "debug");
+    const strip = b.option(bool, "strip", "Strip debug symbols from the binary") orelse !is_debug;
 
     // Host tool: protocol XML -> Zig metadata (generated at build time).
     const protogen = b.addExecutable(.{
@@ -80,7 +80,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_tests.step);
 
     const run_cmd = b.addRunArtifact(exe);
-    run_cmd.addPassthruArgs();
+    if (@hasDecl(std.Build.Step.Run, "addPassthruArgs")) run_cmd.addPassthruArgs();
     const run_step = b.step("run", "Run zshot (must be a Linux target or host)");
     run_step.dependOn(&run_cmd.step);
 }

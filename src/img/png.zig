@@ -142,8 +142,9 @@ test "encode a 2x2 bgra image" {
     var input = std.Io.Reader.fixed(idat.?);
     var history: [std.compress.flate.max_window_len]u8 = undefined;
     var dec = std.compress.flate.Decompress.init(&input, .zlib, &history);
-    const raw = try dec.reader.readAllocAll(a, 14);
-    defer a.free(raw);
+    var raw_buf: [14]u8 = undefined;
+    try dec.reader.readSliceAll(&raw_buf);
+    const raw = &raw_buf;
 
     // 2 rows of (filter byte + 3 bytes per pixel)
     try std.testing.expectEqual(@as(usize, 2 * (1 + 6)), raw.len);

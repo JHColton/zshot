@@ -11,7 +11,7 @@ From the Mac workspace, either copy the cross-compiled binary:
 scp zig-out/bin/zshot fedora:~/zshot
 ```
 
-or build on Fedora with Zig 0.17.1:
+or build on Fedora with Zig 0.16.0 or 0.17.1:
 
 ```sh
 zig build -Doptimize=ReleaseSafe

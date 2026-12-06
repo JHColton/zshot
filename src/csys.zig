@@ -28,8 +28,12 @@ pub const POLL = std.posix.POLL;
 pub const FD_CLOEXEC = std.posix.FD_CLOEXEC;
 pub const E = std.posix.E;
 
-/// Bytes to round a cmsg length up to.
-pub const cmsg_align: usize = if (@TypeOf(c.cmsg_align) == void) 8 else c.cmsg_align;
+/// Bytes to round a cmsg length up to (CMSG_ALIGN). Computed locally so the
+/// same source builds with Zig 0.16 and 0.17 (0.16 has no std.c.cmsg_align).
+pub const cmsg_align: usize = switch (builtin.os.tag) {
+    .linux => @sizeOf(c_long),
+    else => 4,
+};
 
 pub const F_SETFD: c_int = 2;
 pub const SIGPIPE: c_int = 13;

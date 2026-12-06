@@ -2,7 +2,7 @@
     .name = .zshot,
     .version = "0.1.0",
     .fingerprint = 0xff0358d4f0b94828,
-    .minimum_zig_version = "0.17.1",
+    .minimum_zig_version = "0.16.0",
     .dependencies = .{},
     .paths = .{
         "build.zig",
