@@ -161,9 +161,10 @@ fn bytesPerPixel(format: u32) ?usize {
     return switch (format) {
         4, 5, 6 => 4, // Format_RGB32 / ARGB32 / ARGB32_Premultiplied
         13 => 3, // Format_RGB888
-        16, 17, 18 => 8, // Format_RGBX64 / RGBA64 / RGBA64_Premultiplied
-        25, 26, 27 => 4, // Format_RGBX8888 / RGBA8888 / RGBA8888_Premultiplied
-        28 => 3, // Format_BGR888
+        16, 17, 18 => 4, // Format_RGBX8888 / RGBA8888 / RGBA8888_Premultiplied
+        25, 26, 27 => 8, // Format_RGBX64 / RGBA64 / RGBA64_Premultiplied
+        28 => 2, // Format_Grayscale16
+        29 => 3, // Format_BGR888
         else => null,
     };
 }
@@ -182,7 +183,7 @@ fn convertToBgra8(
     errdefer a.free(dst);
 
     const premultiplied = format == 18 or format == 27;
-    const is16 = format == 16 or format == 17 or format == 18;
+    const is16 = format == 25 or format == 26 or format == 27 or format == 28;
 
     var y: usize = 0;
     while (y < height) : (y += 1) {
@@ -199,23 +200,32 @@ fn convertToBgra8(
 
             switch (format) {
                 16, 17, 18 => {
-                    r = std.mem.readInt(u16, srow[so..][0..2], .little);
-                    g = std.mem.readInt(u16, srow[so + 2 ..][0..2], .little);
-                    b = std.mem.readInt(u16, srow[so + 4 ..][0..2], .little);
-                    alpha = if (format == 16) 65535 else std.mem.readInt(u16, srow[so + 6 ..][0..2], .little);
-                },
-                25, 26, 27 => {
+                    // Qt RGBX8888/RGBA8888: byte-ordered R, G, B, A/X.
                     r = srow[so];
                     g = srow[so + 1];
                     b = srow[so + 2];
-                    alpha = if (format == 25) 255 else srow[so + 3];
+                    alpha = if (format == 16) 255 else srow[so + 3];
+                },
+                25, 26, 27 => {
+                    // Qt RGBX64/RGBA64: halfword-ordered R, G, B, A/X.
+                    r = std.mem.readInt(u16, srow[so..][0..2], .little);
+                    g = std.mem.readInt(u16, srow[so + 2 ..][0..2], .little);
+                    b = std.mem.readInt(u16, srow[so + 4 ..][0..2], .little);
+                    alpha = if (format == 25) 65535 else std.mem.readInt(u16, srow[so + 6 ..][0..2], .little);
+                },
+                28 => {
+                    // Grayscale16: one halfword per pixel.
+                    const gray = std.mem.readInt(u16, srow[so..][0..2], .little);
+                    r = gray;
+                    g = gray;
+                    b = gray;
                 },
                 13 => {
                     r = srow[so];
                     g = srow[so + 1];
                     b = srow[so + 2];
                 },
-                28 => {
+                29 => {
                     b = srow[so];
                     g = srow[so + 1];
                     r = srow[so + 2];
