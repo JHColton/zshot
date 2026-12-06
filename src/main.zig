@@ -15,7 +15,7 @@ const wlclient = @import("wl/client.zig");
 const clipboard = @import("wl/clipboard.zig");
 const overlay_mod = @import("ui/overlay.zig");
 
-pub const version = "0.1.16";
+pub const version = "0.1.17";
 
 const Mode = enum { overlay, capture_file, selftest, setup, version, help, print_config, probe };
 

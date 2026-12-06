@@ -79,19 +79,16 @@ const Overlay = struct {
 
     pool: *shm.Pool = undefined,
     frame_buffer: u32 = 0,
-    sel_buffer: u32 = 0,
 
-    dim: *Child = undefined,
-    sel: *Child = undefined,
-    chrome: *Child = undefined,
+    canvas: *Child = undefined,
     badge: *Child = undefined,
     badge_obj: *badge_mod.Badge = undefined,
-    chrome_pool: *shm.Pool = undefined,
-    chrome_buffer: u32 = 0,
-    chrome_map: []align(std.heap.page_size_min) u8 = undefined,
-    chrome_stride: u32 = 0,
-    chrome_old_border: [4]selection.Rect = .{ .{}, .{}, .{}, .{} },
-    chrome_old_cross: [2]selection.Rect = .{ .{}, .{} },
+    canvas_pool: *shm.Pool = undefined,
+    canvas_buffer: u32 = 0,
+    canvas_map: []align(std.heap.page_size_min) u8 = undefined,
+    canvas_stride: u32 = 0,
+    canvas_old_border: [4]selection.Rect = .{ .{}, .{}, .{}, .{} },
+    canvas_old_cross: [2]selection.Rect = .{ .{}, .{} },
 
     sel_rect: selection.Rect = .{},
     dragging: bool = false,
@@ -160,7 +157,7 @@ pub const App = struct {
             teardownOverlay(self, ov);
             if (ov.built) {
                 ov.badge_obj.deinit();
-                ov.chrome_pool.deinit();
+                ov.canvas_pool.deinit();
                 ov.pool.deinit();
             }
         }
@@ -353,7 +350,6 @@ fn buildChrome(app: *App, ov: *Overlay) !void {
         @memcpy(ov.pool.map[off .. off + stride], ov.frame.pixels[off .. off + stride]);
     }
     ov.frame_buffer = try shm.createBuffer(app.a, c, ov.pool.id, 0, ov.frame.width, ov.frame.height, stride, 0);
-    ov.sel_buffer = try shm.createBuffer(app.a, c, ov.pool.id, 0, ov.frame.width, ov.frame.height, stride, 0);
 
     // The pixels now live in the shm mapping; avoid keeping a second copy.
     app.a.free(ov.frame.pixels);
@@ -374,33 +370,22 @@ fn buildChrome(app: *App, ov: *Overlay) !void {
     });
 
     var prev: u32 = ov.surface;
-    ov.dim = try addChild(app, ov, prev, app.solid.buffer(App.solid_dim));
-    app.req(ov.dim.viewport, &protocol.wp_viewport.iface, protocol.wp_viewport.Request.set_destination, &.{
-        .{ .int = ov.logical_w },
-        .{ .int = ov.logical_h },
-    });
-    app.req(ov.dim.subsurface, &protocol.wl_subsurface.iface, protocol.wl_subsurface.Request.set_position, &.{
-        .{ .int = 0 },
-        .{ .int = 0 },
-    });
-    commitChild(app, ov.dim, ov.logical_w, ov.logical_h);
-    prev = ov.dim.surface;
-
-    ov.sel = try addChild(app, ov, prev, null);
-    prev = ov.sel.surface;
-
-    ov.chrome = try addChild(app, ov, prev, null);
-    prev = ov.chrome.surface;
-    ov.chrome_stride = @intCast(ov.logical_w * 4);
-    const chrome_size = @as(usize, ov.chrome_stride) * @as(usize, @intCast(ov.logical_h));
-    ov.chrome_pool = try shm.createPool(app.a, c, chrome_size);
-    @memset(ov.chrome_pool.map, 0);
-    ov.chrome_map = ov.chrome_pool.map;
-    ov.chrome_buffer = try shm.createBuffer(app.a, c, ov.chrome_pool.id, 0, @intCast(ov.logical_w), @intCast(ov.logical_h), ov.chrome_stride, 0);
-    setAttached(app, ov.chrome, ov.chrome_buffer);
-    setViewport(app, ov.chrome, .{ .x = 0, .y = 0, .w = ov.logical_w, .h = ov.logical_h }, ov.logical_w, ov.logical_h);
-    setPosition(app, ov.chrome, 0, 0);
-    commitChild(app, ov.chrome, ov.logical_w, ov.logical_h);
+    ov.canvas = try addChild(app, ov, prev, null);
+    prev = ov.canvas.surface;
+    ov.canvas_stride = @intCast(ov.logical_w * 4);
+    const canvas_size = @as(usize, ov.canvas_stride) * @as(usize, @intCast(ov.logical_h));
+    ov.canvas_pool = try shm.createPool(app.a, c, canvas_size);
+    ov.canvas_map = ov.canvas_pool.map;
+    @memset(ov.canvas_map, 0);
+    if (app.cfg.dim) {
+        const a: u8 = @intFromFloat(@max(@min(app.cfg.dim_opacity, 1.0), 0.0) * 255.0);
+        canvasFill(ov, .{ .x = 0, .y = 0, .w = ov.logical_w, .h = ov.logical_h }, .{ .b = 0, .g = 0, .r = 0, .a = a });
+    }
+    ov.canvas_buffer = try shm.createBuffer(app.a, c, ov.canvas_pool.id, 0, @intCast(ov.logical_w), @intCast(ov.logical_h), ov.canvas_stride, 0);
+    setAttached(app, ov.canvas, ov.canvas_buffer);
+    setViewport(app, ov.canvas, .{ .x = 0, .y = 0, .w = ov.logical_w, .h = ov.logical_h }, ov.logical_w, ov.logical_h);
+    setPosition(app, ov.canvas, 0, 0);
+    commitChild(app, ov.canvas, ov.logical_w, ov.logical_h);
 
     ov.badge = try addChild(app, ov, prev, null);
     ov.badge_obj = try badge_mod.Badge.init(app.a, c);
@@ -594,9 +579,15 @@ fn refresh(app: *App) void {
     app.prev_ptr = .{ .x = app.pointer.x, .y = app.pointer.y };
 }
 
-const ChromeColor = struct { b: u8, g: u8, r: u8, a: u8 };
+const CanvasColor = struct { b: u8, g: u8, r: u8, a: u8 };
 
-fn chromeFill(ov: *Overlay, r: selection.Rect, c: ChromeColor) void {
+fn dimColor(app: *App) CanvasColor {
+    if (!app.cfg.dim) return .{ .b = 0, .g = 0, .r = 0, .a = 0 };
+    const a: u8 = @intFromFloat(@max(@min(app.cfg.dim_opacity, 1.0), 0.0) * 255.0);
+    return .{ .b = 0, .g = 0, .r = 0, .a = a };
+}
+
+fn canvasFill(ov: *Overlay, r: selection.Rect, c: CanvasColor) void {
     const x0 = @max(r.x, 0);
     const y0 = @max(r.y, 0);
     const x1 = @min(r.x + r.w, ov.logical_w);
@@ -605,24 +596,24 @@ fn chromeFill(ov: *Overlay, r: selection.Rect, c: ChromeColor) void {
     var y = y0;
     while (y < y1) : (y += 1) {
         var x = x0;
-        const row = @as(usize, @intCast(y)) * ov.chrome_stride;
+        const row = @as(usize, @intCast(y)) * ov.canvas_stride;
         while (x < x1) : (x += 1) {
             const off = row + @as(usize, @intCast(x)) * 4;
-            ov.chrome_map[off + 0] = c.b;
-            ov.chrome_map[off + 1] = c.g;
-            ov.chrome_map[off + 2] = c.r;
-            ov.chrome_map[off + 3] = c.a;
+            ov.canvas_map[off + 0] = c.b;
+            ov.canvas_map[off + 1] = c.g;
+            ov.canvas_map[off + 2] = c.r;
+            ov.canvas_map[off + 3] = c.a;
         }
     }
 }
 
-fn chromeDamage(app: *App, ov: *Overlay, r: selection.Rect) void {
+fn canvasDamage(app: *App, ov: *Overlay, r: selection.Rect) void {
     const x0 = @max(r.x, 0);
     const y0 = @max(r.y, 0);
     const x1 = @min(r.x + r.w, ov.logical_w);
     const y1 = @min(r.y + r.h, ov.logical_h);
     if (x0 >= x1 or y0 >= y1) return;
-    app.req(ov.chrome.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.damage, &.{
+    app.req(ov.canvas.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.damage, &.{
         .{ .int = x0 },
         .{ .int = y0 },
         .{ .int = x1 - x0 },
@@ -630,66 +621,88 @@ fn chromeDamage(app: *App, ov: *Overlay, r: selection.Rect) void {
     });
 }
 
-fn setChrome(app: *App, ov: *Overlay, strips: [4]selection.Rect, cross: [2]selection.Rect, crosshair: bool) void {
-    const clear = ChromeColor{ .b = 0, .g = 0, .r = 0, .a = 0 };
-    const border = ChromeColor{ .b = 255, .g = 255, .r = 255, .a = 255 };
-    const cross_col = ChromeColor{ .b = 160, .g = 160, .r = 160, .a = 160 };
+/// Up to four rectangles covering `a` minus `b`.
+fn subtractRect(a: selection.Rect, b: selection.Rect, out: *[4]selection.Rect) usize {
+    if (a.isEmpty()) return 0;
+    const ax1 = a.x + a.w;
+    const ay1 = a.y + a.h;
+    const ix0 = @max(a.x, b.x);
+    const iy0 = @max(a.y, b.y);
+    const ix1 = @min(ax1, b.x + b.w);
+    const iy1 = @min(ay1, b.y + b.h);
+    if (ix0 >= ix1 or iy0 >= iy1) {
+        out[0] = a;
+        return 1;
+    }
+    var n: usize = 0;
+    if (iy0 > a.y) {
+        out[n] = .{ .x = a.x, .y = a.y, .w = a.w, .h = iy0 - a.y };
+        n += 1;
+    }
+    if (iy1 < ay1) {
+        out[n] = .{ .x = a.x, .y = iy1, .w = a.w, .h = ay1 - iy1 };
+        n += 1;
+    }
+    if (ix0 > a.x) {
+        out[n] = .{ .x = a.x, .y = iy0, .w = ix0 - a.x, .h = iy1 - iy0 };
+        n += 1;
+    }
+    if (ix1 < ax1) {
+        out[n] = .{ .x = ix1, .y = iy0, .w = ax1 - ix1, .h = iy1 - iy0 };
+        n += 1;
+    }
+    return n;
+}
 
-    for (ov.chrome_old_border) |r| {
-        chromeFill(ov, r, clear);
-        chromeDamage(app, ov, r);
+fn paintSelection(app: *App, ov: *Overlay, old: selection.Rect, new: selection.Rect) void {
+    var rects: [4]selection.Rect = undefined;
+    var n = subtractRect(old, new, &rects);
+    for (rects[0..n]) |r| {
+        canvasFill(ov, r, dimColor(app));
+        canvasDamage(app, ov, r);
     }
-    for (ov.chrome_old_cross) |r| {
-        chromeFill(ov, r, clear);
-        chromeDamage(app, ov, r);
+    n = subtractRect(new, old, &rects);
+    for (rects[0..n]) |r| {
+        canvasFill(ov, r, .{ .b = 0, .g = 0, .r = 0, .a = 0 });
+        canvasDamage(app, ov, r);
     }
-    for (strips) |r| {
-        chromeFill(ov, r, border);
-        chromeDamage(app, ov, r);
+}
+
+fn restoreChrome(app: *App, ov: *Overlay, r: selection.Rect, sel: selection.Rect) void {
+    // Old chrome sits on top of the base layer: dim outside the selection,
+    // transparent inside it. Restore exactly that before drawing new chrome.
+    canvasFill(ov, r, dimColor(app));
+    canvasDamage(app, ov, r);
+    const ix0 = @max(r.x, sel.x);
+    const iy0 = @max(r.y, sel.y);
+    const ix1 = @min(r.x + r.w, sel.x + sel.w);
+    const iy1 = @min(r.y + r.h, sel.y + sel.h);
+    if (ix0 < ix1 and iy0 < iy1) {
+        const inside = selection.Rect{ .x = ix0, .y = iy0, .w = ix1 - ix0, .h = iy1 - iy0 };
+        canvasFill(ov, inside, .{ .b = 0, .g = 0, .r = 0, .a = 0 });
+        canvasDamage(app, ov, inside);
     }
-    if (crosshair) {
-        for (cross) |r| {
-            chromeFill(ov, r, cross_col);
-            chromeDamage(app, ov, r);
-        }
-    }
-    ov.chrome_old_border = strips;
-    ov.chrome_old_cross = if (crosshair) cross else .{ .{}, .{} };
-    app.req(ov.chrome.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.commit, &.{});
 }
 
 fn hideSelection(app: *App, ov: *Overlay) void {
-    setAttached(app, ov.sel, null);
-    app.req(ov.sel.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.commit, &.{});
-    const clear = ChromeColor{ .b = 0, .g = 0, .r = 0, .a = 0 };
-    for (ov.chrome_old_border) |r| {
-        chromeFill(ov, r, clear);
-        chromeDamage(app, ov, r);
+    paintSelection(app, ov, app.prev_rect, .{});
+    for (ov.canvas_old_border) |r| {
+        canvasFill(ov, r, dimColor(app));
+        canvasDamage(app, ov, r);
     }
-    for (ov.chrome_old_cross) |r| {
-        chromeFill(ov, r, clear);
-        chromeDamage(app, ov, r);
+    for (ov.canvas_old_cross) |r| {
+        canvasFill(ov, r, dimColor(app));
+        canvasDamage(app, ov, r);
     }
-    ov.chrome_old_border = .{ .{}, .{}, .{}, .{} };
-    ov.chrome_old_cross = .{ .{}, .{} };
-    app.req(ov.chrome.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.commit, &.{});
+    ov.canvas_old_border = .{ .{}, .{}, .{}, .{} };
+    ov.canvas_old_cross = .{ .{}, .{} };
+    app.req(ov.canvas.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.commit, &.{});
     setAttached(app, ov.badge, null);
     app.req(ov.badge.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.commit, &.{});
 }
 
 fn showSelection(app: *App, ov: *Overlay, rect: selection.Rect) void {
     const pr = selection.mapToPixels(rect, ov.logical_w, ov.logical_h, ov.frame.width, ov.frame.height) orelse return;
-    const src = selection.Rect{
-        .x = @intCast(pr.x),
-        .y = @intCast(pr.y),
-        .w = @intCast(pr.w),
-        .h = @intCast(pr.h),
-    };
-
-    setAttached(app, ov.sel, ov.sel_buffer);
-    setViewport(app, ov.sel, src, rect.w, rect.h);
-    setPosition(app, ov.sel, rect.x, rect.y);
-    commitChild(app, ov.sel, rect.w, rect.h);
 
     const bw = @max(app.cfg.border_width, 1);
     const strips = [4]selection.Rect{
@@ -700,7 +713,29 @@ fn showSelection(app: *App, ov: *Overlay, rect: selection.Rect) void {
     };
     const vert = selection.Rect{ .x = app.pointer.x - @divTrunc(bw, 2), .y = 0, .w = bw, .h = ov.logical_h };
     const horiz = selection.Rect{ .x = 0, .y = app.pointer.y - @divTrunc(bw, 2), .w = ov.logical_w, .h = bw };
-    setChrome(app, ov, strips, .{ vert, horiz }, app.cfg.crosshair);
+    const cross = [2]selection.Rect{ vert, horiz };
+
+    // Reveal/dim only the symmetric difference of the old and new selection;
+    // this keeps the update proportional to the movement, not the area.
+    paintSelection(app, ov, app.prev_rect, rect);
+
+    for (ov.canvas_old_border) |r| restoreChrome(app, ov, r, rect);
+    for (ov.canvas_old_cross) |r| restoreChrome(app, ov, r, rect);
+    const border = CanvasColor{ .b = 255, .g = 255, .r = 255, .a = 255 };
+    const cross_col = CanvasColor{ .b = 160, .g = 160, .r = 160, .a = 160 };
+    for (strips) |r| {
+        canvasFill(ov, r, border);
+        canvasDamage(app, ov, r);
+    }
+    if (app.cfg.crosshair) {
+        for (cross) |r| {
+            canvasFill(ov, r, cross_col);
+            canvasDamage(app, ov, r);
+        }
+    }
+    ov.canvas_old_border = strips;
+    ov.canvas_old_cross = if (app.cfg.crosshair) cross else .{ .{}, .{} };
+    app.req(ov.canvas.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.commit, &.{});
 
     if (app.cfg.show_size) {
         var buf: [64]u8 = undefined;
@@ -814,7 +849,7 @@ fn teardownOverlay(app: *App, ov: *Overlay) void {
         app.client.conn.destroyProxy(id);
         ov.frame_cb = null;
     }
-    for ([_]*Child{ ov.dim, ov.sel, ov.chrome, ov.badge }) |child| {
+    for ([_]*Child{ ov.canvas, ov.badge }) |child| {
         app.req(child.subsurface, &protocol.wl_subsurface.iface, protocol.wl_subsurface.Request.destroy, &.{});
         app.req(child.viewport, &protocol.wp_viewport.iface, protocol.wp_viewport.Request.destroy, &.{});
         app.req(child.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.destroy, &.{});
