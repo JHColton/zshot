@@ -44,6 +44,7 @@ const FnAtEnd = *const fn (m: *anyopaque, complete: c_int) callconv(.c) c_int;
 const FnPeekType = *const fn (m: *anyopaque, t: *c_char, contents: *?[*:0]const u8) callconv(.c) c_int;
 const FnReadBasic = *const fn (m: *anyopaque, t: c_char, p: ?*anyopaque) callconv(.c) c_int;
 const FnErrorFree = *const fn (err: *BusError) callconv(.c) void;
+const FnGetSignature = *const fn (m: *anyopaque, complete: c_int) callconv(.c) ?[*:0]const u8;
 
 pub const SdBus = struct {
     lib: std.DynLib,
@@ -64,6 +65,7 @@ pub const SdBus = struct {
     peek_type: FnPeekType,
     read_basic: FnReadBasic,
     error_free: FnErrorFree,
+    get_signature: FnGetSignature,
 
     pub fn open() bus.Error!SdBus {
         var lib = std.DynLib.open("libsystemd.so.0") catch return bus.Error.LibraryMissing;
@@ -87,6 +89,7 @@ pub const SdBus = struct {
             .peek_type = try lookup(FnPeekType, &lib, "sd_bus_message_peek_type"),
             .read_basic = try lookup(FnReadBasic, &lib, "sd_bus_message_read_basic"),
             .error_free = try lookup(FnErrorFree, &lib, "sd_bus_error_free"),
+            .get_signature = try lookup(FnGetSignature, &lib, "sd_bus_message_get_signature"),
         };
 
         var conn: ?*anyopaque = null;
@@ -254,18 +257,57 @@ pub const SdBus = struct {
     }
 
     fn parseReply(self: *SdBus, m: *anyopaque, out: *bus.Reply) bus.Error!void {
-        try check(self.enter_container(m, 'a', "{sv}"), "enter reply array");
-        defer _ = self.exit_container(m);
+        const full_sig = if (self.get_signature(m, 1)) |p| std.mem.span(p) else "";
+        log.info("ScreenShot2 reply signature: '{s}'", .{full_sig});
 
+        const array_rc = self.enter_container(m, 'a', "{sv}");
+        if (array_rc < 0) {
+            log.err("enter reply array failed (rc={d}, signature='{s}')", .{ array_rc, full_sig });
+            return bus.Error.UnexpectedReply;
+        }
+        if (array_rc == 0) {
+            log.err("reply contains an empty array (signature='{s}')", .{full_sig});
+            return bus.Error.UnexpectedReply;
+        }
+        defer _ = self.exit_container(m);
+        if (log.verbose) {
+            const cur = if (self.get_signature(m, 0)) |p| std.mem.span(p) else "";
+            log.debug("reply array entered; current signature '{s}'", .{cur});
+        }
+
+        var entries: usize = 0;
         while (true) {
             const at_end = self.at_end(m, 0);
             if (at_end < 0) return bus.Error.UnexpectedReply;
             if (at_end > 0) break;
 
-            try check(self.enter_container(m, 'e', "sv"), "enter reply dict entry");
+            if (log.verbose) {
+                var pt: c_char = 0;
+                var pc: ?[*:0]const u8 = null;
+                const peek_rc = self.peek_type(m, &pt, &pc);
+                const cur = if (self.get_signature(m, 0)) |p| std.mem.span(p) else "";
+                log.debug("before dict entry: peek_rc={d} type='{c}' contents='{s}' sig='{s}' at_end={d}", .{
+                    peek_rc,
+                    if (peek_rc > 0) @as(u8, @bitCast(pt)) else '?',
+                    if (pc) |p| std.mem.span(p) else "",
+                    cur,
+                    at_end,
+                });
+            }
+            const entry_rc = self.enter_container(m, 'e', "sv");
+            if (entry_rc < 0) {
+                const cur_sig = if (self.get_signature(m, 0)) |p| std.mem.span(p) else "";
+                log.err("enter reply dict entry failed (rc={d}, entries={d}, current signature='{s}')", .{
+                    entry_rc, entries, cur_sig,
+                });
+                return bus.Error.UnexpectedReply;
+            }
+            if (entry_rc == 0) break;
+
             var key: ?[*:0]const u8 = null;
             try check(self.read_basic(m, 's', @ptrCast(&key)), "read reply key");
             const key_name = if (key) |k| std.mem.span(k) else "";
+            if (log.verbose) log.debug("reply entry '{s}'", .{key_name});
 
             var t: c_char = 0;
             var contents: ?[*:0]const u8 = null;
@@ -288,19 +330,20 @@ pub const SdBus = struct {
                 var v: ?[*:0]const u8 = null;
                 try check(self.read_basic(m, 's', @ptrCast(&v)), "read reply string");
                 if (std.mem.eql(u8, key_name, "screen")) {
-                    if (v) |s| out.setScreen(std.mem.span(s));
+                    if (v) |sv| out.setScreen(std.mem.span(sv));
                 }
             } else if (t == 'b') {
                 var v: c_int = 0;
                 try check(self.read_basic(m, 'b', @ptrCast(&v)), "read reply bool");
-            } else {
-                // Unknown value type; the container machinery still needs to
-                // consume it, which exit_container does.
+            } else if (log.verbose) {
+                log.debug("ignoring reply entry '{s}' of type '{c}'", .{ key_name, @as(u8, @bitCast(t)) });
             }
 
             _ = self.exit_container(m); // variant
             _ = self.exit_container(m); // dict entry
+            entries += 1;
         }
+        if (entries == 0) log.err("reply dict had no entries", .{});
     }
 
     fn mapError(err: *const BusError) bus.Error {
