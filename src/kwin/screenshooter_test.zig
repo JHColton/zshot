@@ -205,3 +205,72 @@ test "RGBX64 (Qt format 25) frame is converted to 8-bit BGRA" {
     try std.testing.expectEqual(@as(u32, 5), frame.format);
     try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 255, 0, 255, 0, 255 }, frame.pixels);
 }
+
+test "RGBA8888 (Qt format 17) keeps alpha while swapping R/B" {
+    const a = std.testing.allocator;
+    const payload = [8]u8{ 10, 20, 30, 40, 200, 150, 100, 50 };
+    var mock = Mock{ .payload = &payload, .width = 2, .height = 1, .stride = 8, .format = 17 };
+    var frame = try screenshooter.captureActive(a, mock.backend(), .{});
+    defer frame.deinit();
+    try std.testing.expectEqualSlices(u8, &.{ 30, 20, 10, 40, 100, 150, 200, 50 }, frame.pixels);
+}
+
+test "RGBA8888 premultiplied (Qt format 18) is un-premultiplied" {
+    const a = std.testing.allocator;
+    // Premultiplied r=25,g=50,b=12 at a=100 -> r=64,g=128,b=31.
+    const payload = [4]u8{ 25, 50, 12, 100 };
+    var mock = Mock{ .payload = &payload, .width = 1, .height = 1, .stride = 4, .format = 18 };
+    var frame = try screenshooter.captureActive(a, mock.backend(), .{});
+    defer frame.deinit();
+    try std.testing.expectEqualSlices(u8, &.{ 31, 128, 64, 100 }, frame.pixels);
+}
+
+test "RGB888 (Qt format 13) expands to BGRA with opaque alpha" {
+    const a = std.testing.allocator;
+    const payload = [6]u8{ 255, 0, 0, 0, 255, 0 };
+    var mock = Mock{ .payload = &payload, .width = 2, .height = 1, .stride = 6, .format = 13 };
+    var frame = try screenshooter.captureActive(a, mock.backend(), .{});
+    defer frame.deinit();
+    try std.testing.expectEqual(@as(u32, 8), frame.stride);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 255, 0, 255, 0, 255 }, frame.pixels);
+}
+
+test "BGR888 (Qt format 29) expands to BGRA with opaque alpha" {
+    const a = std.testing.allocator;
+    const payload = [6]u8{ 0, 0, 255, 0, 255, 0 };
+    var mock = Mock{ .payload = &payload, .width = 2, .height = 1, .stride = 6, .format = 29 };
+    var frame = try screenshooter.captureActive(a, mock.backend(), .{});
+    defer frame.deinit();
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 255, 0, 255, 0, 255 }, frame.pixels);
+}
+
+test "Grayscale16 (Qt format 28) is opaque (alpha regression)" {
+    const a = std.testing.allocator;
+    const payload = [4]u8{ 0xff, 0xff, 0x00, 0x80 }; // 65535, 32768
+    var mock = Mock{ .payload = &payload, .width = 2, .height = 1, .stride = 4, .format = 28 };
+    var frame = try screenshooter.captureActive(a, mock.backend(), .{});
+    defer frame.deinit();
+    try std.testing.expectEqualSlices(u8, &.{ 255, 255, 255, 255, 128, 128, 128, 255 }, frame.pixels);
+}
+
+test "RGBA64 (Qt format 26) scales alpha to 8-bit" {
+    const a = std.testing.allocator;
+    const payload = [8]u8{ 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80 };
+    var mock = Mock{ .payload = &payload, .width = 1, .height = 1, .stride = 8, .format = 26 };
+    var frame = try screenshooter.captureActive(a, mock.backend(), .{});
+    defer frame.deinit();
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 128 }, frame.pixels);
+}
+
+test "beginCapture + finish drains into a caller buffer" {
+    const a = std.testing.allocator;
+    const payload = [8]u8{ 255, 0, 0, 255, 0, 255, 0, 255 }; // format 16
+    var mock = Mock{ .payload = &payload, .width = 2, .height = 1, .stride = 8, .format = 16 };
+    var cap = try screenshooter.beginCapture(mock.backend(), null, .{});
+    try std.testing.expectEqual(@as(usize, 8), cap.capacity());
+    var buf: [8]u8 = undefined;
+    var frame = try cap.finish(a, &buf);
+    defer frame.deinit();
+    try std.testing.expect(!frame.pixels_owned);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 255, 0, 255, 0, 255 }, frame.pixels);
+}

@@ -96,6 +96,9 @@ const Overlay = struct {
     sel_rect: selection.Rect = .{},
     dragging: bool = false,
     built: bool = false,
+    /// Frame was drained straight into `pool` at capture time; buildChrome
+    /// must not allocate a pool or memcpy the frame into it.
+    frame_in_pool: bool = false,
     pools_live: bool = false,
     frame_cb: ?u32 = null,
     badge_text: [64]u8 = undefined,
@@ -198,23 +201,23 @@ pub fn start(
     for (client.outputs.items) |o| {
         if (o.removed or o.name().len == 0 or o.logical_w <= 0 or o.logical_h <= 0) continue;
         var frame: screenshooter.Frame = undefined;
+        var frame_pool: ?*shm.Pool = null;
         if (cfg.demo) {
             frame = try synthFrame(a, o);
         } else {
             if (log.verbose) log.debug("capturing {s} ({d}x{d})", .{ o.name(), o.logical_w, o.logical_h });
             const be = backend orelse return Error.NoOutputs;
-            frame = screenshooter.captureScreen(a, be, o.name(), .{
-                .native_resolution = true,
-                .include_cursor = cfg.include_cursor,
-            }) catch |e| {
+            const captured = captureIntoPool(app, o, be) catch |e| {
                 log.err("failed to capture {s}: {s}", .{ o.name(), @errorName(e) });
                 return e;
             };
+            frame = captured.frame;
+            frame_pool = captured.pool;
         }
         const fptr = try a.create(screenshooter.Frame);
         fptr.* = frame;
         try app.frames.append(a, fptr);
-        try createWindow(app, o, fptr);
+        try createWindow(app, o, fptr, frame_pool);
     }
     if (app.overlays.items.len == 0) return Error.NoOutputs;
 
@@ -234,6 +237,28 @@ pub fn start(
     for (app.overlays.items) |ov| try buildChrome(app, ov);
     app.flush();
     return app;
+}
+
+/// Capture one output draining directly into a fresh wl_shm pool sized for
+/// the frame (converted in place there when needed), so the overlay never
+/// holds a second heap copy of the pixels.
+fn captureIntoPool(app: *App, output: *wlclient.Output, backend: bus.Backend) !struct {
+    frame: screenshooter.Frame,
+    pool: *shm.Pool,
+} {
+    var cap = try screenshooter.beginCapture(backend, output.name(), .{
+        .native_resolution = true,
+        .include_cursor = app.cfg.include_cursor,
+    });
+    const pool = shm.createPool(app.a, app.client, cap.capacity()) catch {
+        cap.abandon();
+        return Error.PoolFailed;
+    };
+    const frame = cap.finish(app.a, pool.map) catch |e| {
+        pool.deinit();
+        return e;
+    };
+    return .{ .frame = frame, .pool = pool };
 }
 
 /// Synthetic frame for `--demo` (no D-Bus/capture required).
@@ -268,13 +293,18 @@ fn synthFrame(a: std.mem.Allocator, o: *wlclient.Output) !screenshooter.Frame {
         .scale = 1.0,
         .screen = try a.dupe(u8, o.name()),
         .pixels = pixels,
+        .storage = pixels,
     };
 }
 
-fn createWindow(app: *App, output: *wlclient.Output, frame: *screenshooter.Frame) !void {
+fn createWindow(app: *App, output: *wlclient.Output, frame: *screenshooter.Frame, pool: ?*shm.Pool) !void {
     const c = app.client;
     const ov = try app.a.create(Overlay);
     ov.* = .{ .app = app, .output = output, .frame = frame };
+    if (pool) |p| {
+        ov.pool = p;
+        ov.frame_in_pool = true;
+    }
 
     ov.surface = try c.conn.allocateId();
     try c.conn.register(ov.surface, &protocol.wl_surface.iface, @ptrCast(ov));
@@ -321,19 +351,24 @@ fn buildChrome(app: *App, ov: *Overlay) !void {
     });
 
     const stride: u32 = ov.frame.stride;
-    const size: usize = @as(usize, stride) * ov.frame.height;
-    ov.pool = try shm.createPool(app.a, c, size);
-    var row: u32 = 0;
-    while (row < ov.frame.height) : (row += 1) {
-        const off = @as(usize, row) * stride;
-        @memcpy(ov.pool.map[off .. off + stride], ov.frame.pixels[off .. off + stride]);
-    }
-    ov.frame_buffer = try shm.createBuffer(app.a, c, ov.pool.id, 0, ov.frame.width, ov.frame.height, stride, 0);
+    if (ov.frame_in_pool) {
+        // Capture already drained (and converted) into this pool.
+        ov.frame_buffer = try shm.createBuffer(app.a, c, ov.pool.id, 0, ov.frame.width, ov.frame.height, stride, 0);
+    } else {
+        const size: usize = @as(usize, stride) * ov.frame.height;
+        ov.pool = try shm.createPool(app.a, c, size);
+        var row: u32 = 0;
+        while (row < ov.frame.height) : (row += 1) {
+            const off = @as(usize, row) * stride;
+            @memcpy(ov.pool.map[off .. off + stride], ov.frame.pixels[off .. off + stride]);
+        }
+        ov.frame_buffer = try shm.createBuffer(app.a, c, ov.pool.id, 0, ov.frame.width, ov.frame.height, stride, 0);
 
-    // The pixels now live in the shm mapping; avoid keeping a second copy.
-    app.a.free(ov.frame.pixels);
-    ov.frame.pixels = ov.pool.map;
-    ov.frame.pixels_owned = false;
+        // The pixels now live in the shm mapping; avoid keeping a second copy.
+        app.a.free(ov.frame.pixels);
+        ov.frame.pixels = ov.pool.map;
+        ov.frame.pixels_owned = false;
+    }
 
     app.req(ov.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.set_buffer_scale, &.{.{ .int = 1 }});
     app.req(ov.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.attach, &.{

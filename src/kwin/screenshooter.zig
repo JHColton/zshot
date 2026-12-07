@@ -3,6 +3,12 @@
 //! KWin sends the D-Bus reply *before* its writer thread starts and the writer
 //! uses a non-blocking pipe, so after the call returns we can simply read the
 //! expected number of bytes (the writer unblocks as we drain).
+//!
+//! Capture is two-phase (`beginCapture` + `Capture.finish`) so callers that
+//! already own a suitably sized buffer (the overlay's wl_shm pool) can drain
+//! straight into it — one copy of the frame total, converted in place —
+//! instead of allocating a heap frame and memcpy-ing it into the pool. The
+//! convenience `captureScreen`/`captureActive` wrappers allocate the buffer.
 
 const std = @import("std");
 const csys = @import("../csys.zig");
@@ -18,11 +24,18 @@ pub const Frame = struct {
     scale: f64,
     screen: []u8,
     pixels: []u8,
+    /// Full allocation backing `pixels` when `pixels_owned` (the pixel
+    /// slice may be a shorter view after in-place conversion shrinks the
+    /// source). Empty when the caller owns the destination buffer (e.g. a
+    /// wl_shm pool drained into directly).
+    storage: []u8 = &.{},
     pixels_owned: bool = true,
 
     pub fn deinit(self: *Frame) void {
         self.a.free(self.screen);
-        if (self.pixels_owned) self.a.free(self.pixels);
+        if (self.pixels_owned) {
+            self.a.free(if (self.storage.len > 0) self.storage else self.pixels);
+        }
     }
 };
 
@@ -35,33 +48,110 @@ pub const Error = bus.Error || error{
 
 pub const READ_TIMEOUT_MS: i64 = 10_000;
 
-pub fn captureScreen(
-    a: std.mem.Allocator,
-    backend: bus.Backend,
-    screen_name: []const u8,
-    opts: bus.Options,
-) Error!Frame {
-    return captureImpl(a, backend, screen_name, opts);
-}
+/// A capture whose D-Bus reply has arrived (dimensions known) but whose
+/// pixels have not been drained yet. `finish` consumes it (the read fd is
+/// always closed); call `abandon` instead if giving up before finishing.
+pub const Capture = struct {
+    reply: bus.Reply,
+    read_fd: csys.fd_t,
+    expected: usize,
+    start_ms: i64,
 
-pub fn captureActive(
-    a: std.mem.Allocator,
-    backend: bus.Backend,
-    opts: bus.Options,
-) Error!Frame {
-    return captureImpl(a, backend, null, opts);
-}
+    /// Bytes a destination buffer must hold: the raw source size, grown to
+    /// the BGRA8 size when in-place conversion expands (3→4 or 2→4 bpp).
+    pub fn capacity(self: *const Capture) usize {
+        if (isDirectFormat(self.reply.format)) return self.expected;
+        const converted = @as(usize, self.reply.width) * 4 * self.reply.height;
+        return @max(self.expected, converted);
+    }
 
-fn captureImpl(
-    a: std.mem.Allocator,
+    pub fn abandon(self: *Capture) void {
+        csys.close(self.read_fd);
+    }
+
+    /// Drain the pipe into `dst` (length >= `capacity()`), converting to
+    /// 8-bit BGRA in place when the source format needs it. The returned
+    /// frame borrows `dst`; ownership stays with the caller.
+    pub fn finish(self: *Capture, a: std.mem.Allocator, dst: []u8) Error!Frame {
+        defer csys.close(self.read_fd);
+        const reply = &self.reply;
+
+        if (dst.len < self.capacity()) {
+            log.err("capture destination too small: {d} < {d}", .{ dst.len, self.capacity() });
+            return Error.CaptureFailed;
+        }
+
+        const pixels = dst[0..self.expected];
+        const deadline = self.start_ms + READ_TIMEOUT_MS;
+        var off: usize = 0;
+        while (off < self.expected) {
+            const now = csys.nowMs();
+            if (now >= deadline) return Error.Timeout;
+            const remaining: i32 = @intCast(deadline - now);
+            const ready = csys.waitReadable(self.read_fd, remaining) catch |e| switch (e) {
+                error.Closed => false,
+                else => return Error.ReadFailed,
+            };
+            if (!ready) {
+                // EOF: the writer is gone. If we got a short frame, fail.
+                break;
+            }
+            const n = csys.readFd(self.read_fd, pixels[off..]) catch return Error.ReadFailed;
+            if (n == 0) break;
+            off += n;
+        }
+        if (off != self.expected) {
+            log.err("short capture: expected {d} bytes, got {d}", .{ self.expected, off });
+            return Error.CaptureFailed;
+        }
+        if (log.verbose) {
+            log.debug("captured {s} {d}x{d} stride {d} format {d} scale {d:.2} in {d} ms", .{
+                reply.screen(), reply.width, reply.height, reply.stride, reply.format, reply.scale, csys.nowMs() - self.start_ms,
+            });
+        }
+
+        const screen = try a.dupe(u8, reply.screen());
+        errdefer a.free(screen);
+
+        // Normalize every supported KWin pixel format to 8-bit BGRA (Qt ARGB32
+        // little-endian layout), which the overlay crop and PNG encoder expect.
+        var stride: u32 = reply.stride;
+        var format: u32 = reply.format;
+        var pix_len = self.expected;
+        if (!isDirectFormat(format)) {
+            convertInPlace(dst, reply.width, reply.height, reply.stride, format) catch |e| {
+                log.err("failed to convert KWin format {d}: {s}", .{ format, @errorName(e) });
+                return Error.CaptureFailed;
+            };
+            stride = reply.width * 4;
+            format = 5;
+            pix_len = @as(usize, reply.width) * 4 * reply.height;
+            if (log.verbose) log.debug("converted KWin format {d} to BGRA8 ({d}x{d})", .{ reply.format, reply.width, reply.height });
+        }
+
+        return .{
+            .a = a,
+            .width = reply.width,
+            .height = reply.height,
+            .stride = stride,
+            .format = format,
+            .scale = reply.scale,
+            .screen = screen,
+            .pixels = dst[0..pix_len],
+            .pixels_owned = false,
+        };
+    }
+};
+
+/// Start a capture: create the pipe, make the D-Bus call, validate the
+/// reply geometry. Pixels are not drained yet — see `Capture.finish`.
+pub fn beginCapture(
     backend: bus.Backend,
     screen_name: ?[]const u8,
     opts: bus.Options,
-) Error!Frame {
+) Error!Capture {
     const fds = csys.pipe() catch return Error.PipeFailed;
-    var write_open = true;
-    defer csys.close(fds[0]);
-    defer if (write_open) csys.close(fds[1]);
+    errdefer csys.close(fds[0]);
 
     const reply = if (screen_name) |name|
         try backend.captureScreen(name, fds[1], opts)
@@ -70,10 +160,10 @@ fn captureImpl(
 
     // KWin duplicated the fd; close ours so the reader sees EOF when it is done.
     csys.close(fds[1]);
-    write_open = false;
 
     const bpp = bytesPerPixel(reply.format) orelse {
         log.err("unsupported KWin image format {d}", .{reply.format});
+        csys.close(fds[0]);
         return Error.CaptureFailed;
     };
     log.debug("KWin frame: {d}x{d} stride={d} format={d} bpp={d} scale={d:.2}", .{
@@ -83,6 +173,7 @@ fn captureImpl(
         log.err("invalid stride {d}: {d}x{d} format {d} needs at least {d} bytes/row", .{
             reply.stride, reply.width, reply.height, reply.format, reply.width * bpp,
         });
+        csys.close(fds[0]);
         return Error.CaptureFailed;
     }
 
@@ -91,70 +182,56 @@ fn captureImpl(
         log.err("implausible frame size: {d}x{d} stride={d} => {d} bytes", .{
             reply.width, reply.height, reply.stride, expected,
         });
+        csys.close(fds[0]);
         return Error.CaptureFailed;
     }
 
-    var pixels = try a.alloc(u8, expected);
-    errdefer a.free(pixels);
-
-    const start = csys.nowMs();
-    const deadline = start + READ_TIMEOUT_MS;
-    var off: usize = 0;
-    while (off < expected) {
-        const now = csys.nowMs();
-        if (now >= deadline) return Error.Timeout;
-        const remaining: i32 = @intCast(deadline - now);
-        const ready = csys.waitReadable(fds[0], remaining) catch |e| switch (e) {
-            error.Closed => false,
-            else => return Error.ReadFailed,
-        };
-        if (!ready) {
-            // EOF: the writer is gone. If we got a short frame, fail.
-            break;
-        }
-        const n = csys.readFd(fds[0], pixels[off..]) catch return Error.ReadFailed;
-        if (n == 0) break;
-        off += n;
-    }
-    if (off != expected) {
-        log.err("short capture: expected {d} bytes, got {d}", .{ expected, off });
-        return Error.CaptureFailed;
-    }
-    if (log.verbose) {
-        log.debug("captured {s} {d}x{d} stride {d} format {d} scale {d:.2} in {d} ms", .{
-            reply.screen(), reply.width, reply.height, reply.stride, reply.format, reply.scale, csys.nowMs() - start,
-        });
-    }
-
-    const screen = try a.dupe(u8, reply.screen());
-    errdefer a.free(screen);
-
-    // Normalize every supported KWin pixel format to 8-bit BGRA (Qt ARGB32
-    // little-endian layout), which the overlay crop and PNG encoder expect.
-    var stride: u32 = reply.stride;
-    var format: u32 = reply.format;
-    if (format != 4 and format != 5 and format != 6) {
-        const converted = convertToBgra8(a, pixels, reply.width, reply.height, reply.stride, format) catch |e| {
-            log.err("failed to convert KWin format {d}: {s}", .{ format, @errorName(e) });
-            return Error.CaptureFailed;
-        };
-        a.free(pixels);
-        pixels = converted;
-        stride = reply.width * 4;
-        format = 5;
-        if (log.verbose) log.debug("converted KWin format {d} to BGRA8 ({d}x{d})", .{ reply.format, reply.width, reply.height });
-    }
-
-    return Frame{
-        .a = a,
-        .width = reply.width,
-        .height = reply.height,
-        .stride = stride,
-        .format = format,
-        .scale = reply.scale,
-        .screen = screen,
-        .pixels = pixels,
+    return .{
+        .reply = reply,
+        .read_fd = fds[0],
+        .expected = expected,
+        .start_ms = csys.nowMs(),
     };
+}
+
+pub fn captureScreen(
+    a: std.mem.Allocator,
+    backend: bus.Backend,
+    screen_name: []const u8,
+    opts: bus.Options,
+) Error!Frame {
+    return captureVia(a, backend, screen_name, opts);
+}
+
+pub fn captureActive(
+    a: std.mem.Allocator,
+    backend: bus.Backend,
+    opts: bus.Options,
+) Error!Frame {
+    return captureVia(a, backend, null, opts);
+}
+
+fn captureVia(
+    a: std.mem.Allocator,
+    backend: bus.Backend,
+    screen_name: ?[]const u8,
+    opts: bus.Options,
+) Error!Frame {
+    var cap = try beginCapture(backend, screen_name, opts);
+    const buf = a.alloc(u8, cap.capacity()) catch {
+        cap.abandon();
+        return Error.OutOfMemory;
+    };
+    errdefer a.free(buf);
+    var frame = try cap.finish(a, buf);
+    frame.pixels_owned = true;
+    frame.storage = buf;
+    return frame;
+}
+
+fn isDirectFormat(format: u32) bool {
+    // Qt Format_RGB32/ARGB32/ARGB32_Premultiplied: already BGRA8 bytes.
+    return format == 4 or format == 5 or format == 6;
 }
 
 fn bytesPerPixel(format: u32) ?usize {
@@ -169,89 +246,204 @@ fn bytesPerPixel(format: u32) ?usize {
     };
 }
 
-fn convertToBgra8(
-    a: std.mem.Allocator,
-    src: []const u8,
-    width: u32,
-    height: u32,
-    src_stride: u32,
-    format: u32,
-) ![]u8 {
-    const bpp = bytesPerPixel(format) orelse return error.CaptureFailed;
-    const dst_stride: usize = @as(usize, width) * 4;
-    const dst = try a.alloc(u8, dst_stride * height);
-    errdefer a.free(dst);
-
-    const premultiplied = format == 18 or format == 27;
-    const is16 = format == 25 or format == 26 or format == 27 or format == 28;
-
-    var y: usize = 0;
-    while (y < height) : (y += 1) {
-        const srow = src[y * src_stride ..];
-        const drow = dst[y * dst_stride ..];
-        var x: usize = 0;
-        while (x < width) : (x += 1) {
-            const so = x * bpp;
-            const do = x * 4;
-            var r: u32 = 0;
-            var g: u32 = 0;
-            var b: u32 = 0;
-            var alpha: u32 = 255;
-
-            switch (format) {
-                16, 17, 18 => {
-                    // Qt RGBX8888/RGBA8888: byte-ordered R, G, B, A/X.
-                    r = srow[so];
-                    g = srow[so + 1];
-                    b = srow[so + 2];
-                    alpha = if (format == 16) 255 else srow[so + 3];
-                },
-                25, 26, 27 => {
-                    // Qt RGBX64/RGBA64: halfword-ordered R, G, B, A/X.
-                    r = std.mem.readInt(u16, srow[so..][0..2], .little);
-                    g = std.mem.readInt(u16, srow[so + 2 ..][0..2], .little);
-                    b = std.mem.readInt(u16, srow[so + 4 ..][0..2], .little);
-                    alpha = if (format == 25) 65535 else std.mem.readInt(u16, srow[so + 6 ..][0..2], .little);
-                },
-                28 => {
-                    // Grayscale16: one halfword per pixel.
-                    const gray = std.mem.readInt(u16, srow[so..][0..2], .little);
-                    r = gray;
-                    g = gray;
-                    b = gray;
-                },
-                13 => {
-                    r = srow[so];
-                    g = srow[so + 1];
-                    b = srow[so + 2];
-                },
-                29 => {
-                    b = srow[so];
-                    g = srow[so + 1];
-                    r = srow[so + 2];
-                },
-                else => return error.CaptureFailed,
-            }
-
-            if (premultiplied and alpha != 0 and alpha != 65535 and alpha != 255) {
-                const max: u64 = if (is16) 65535 else 255;
-                const al: u64 = alpha;
-                r = @intCast(@min(max, (@as(u64, r) * max + al / 2) / al));
-                g = @intCast(@min(max, (@as(u64, g) * max + al / 2) / al));
-                b = @intCast(@min(max, (@as(u64, b) * max + al / 2) / al));
-            }
-
-            const r8: u8 = if (is16) @intCast((r + 128) / 257) else @intCast(r);
-            const g8: u8 = if (is16) @intCast((g + 128) / 257) else @intCast(g);
-            const b8: u8 = if (is16) @intCast((b + 128) / 257) else @intCast(b);
-            const a8: u8 = if (is16) @intCast((alpha + 128) / 257) else @intCast(alpha);
-
-            // Destination is Qt ARGB32 little-endian: B, G, R, A.
-            drow[do] = b8;
-            drow[do + 1] = g8;
-            drow[do + 2] = r8;
-            drow[do + 3] = a8;
-        }
+/// Exact `(v + 128) / 257` (round-to-nearest 16→8 bit) without division.
+/// The result is the high byte, ±1 depending on the low byte; these
+/// comptime tables hold the thresholds: below `down[hi]` the result is
+/// `hi - 1`, at or above `up[hi]` it is `hi + 1`, in between it is `hi`.
+/// (Exhaustively tested against the division for every u16 below.)
+const scale16_down: [256]u16 = blk: {
+    @setEvalBranchQuota(100_000);
+    var t: [256]u16 = undefined;
+    for (0..256, 0..) |hi, i| {
+        var thr: u16 = 0;
+        while (thr < 256 and (hi * 256 + thr + 128) / 257 < hi) : (thr += 1) {}
+        t[i] = thr;
     }
-    return dst;
+    break :blk t;
+};
+const scale16_up: [256]u16 = blk: {
+    @setEvalBranchQuota(100_000);
+    var t: [256]u16 = undefined;
+    for (0..256, 0..) |hi, i| {
+        var thr: u16 = 256;
+        for (0..256) |lo| {
+            if ((hi * 256 + lo + 128) / 257 > hi) {
+                thr = @intCast(lo);
+                break;
+            }
+        }
+        t[i] = thr;
+    }
+    break :blk t;
+};
+
+fn scale16to8(v: u16) u8 {
+    const hi: usize = v >> 8;
+    const lo: u16 = v & 0xff;
+    if (lo >= scale16_up[hi]) return @intCast(hi + 1);
+    if (lo < scale16_down[hi]) return @intCast(hi - 1);
+    return @intCast(hi);
+}
+
+test "scale16to8 matches (v + 128) / 257 for every u16" {
+    for (0..65536) |vi| {
+        const v: u16 = @intCast(vi);
+        const expected: u8 = @intCast((vi + 128) / 257);
+        try std.testing.expectEqual(expected, scale16to8(v));
+    }
+}
+
+/// Convert the frame at the start of `buf` to 8-bit BGRA in place.
+/// `buf` must hold at least `max(src_stride*height, width*4*height)` bytes.
+/// Same-size formats convert forward, shrinking formats (8→4 bpp) forward,
+/// and expanding formats (3→4, 2→4 bpp) backward, so a pixel's bytes are
+/// always held in registers before its destination bytes are written.
+fn convertInPlace(buf: []u8, width: u32, height: u32, src_stride: u32, format: u32) Error!void {
+    const w: usize = width;
+    const h: usize = height;
+    const dst_stride: usize = w * 4;
+
+    switch (format) {
+        16, 17 => { // RGBX8888 / RGBA8888: swap R and B, force or keep alpha.
+            var y: usize = 0;
+            while (y < h) : (y += 1) {
+                const row = y * src_stride;
+                var x: usize = 0;
+                while (x < w) : (x += 1) {
+                    const off = row + x * 4;
+                    const px = std.mem.readInt(u32, buf[off..][0..4], .little);
+                    const swapped = (px & 0x0000_ff00) | ((px >> 16) & 0xff) | ((px & 0xff) << 16);
+                    const out_px = if (format == 16)
+                        swapped | 0xff00_0000
+                    else
+                        swapped | (px & 0xff00_0000);
+                    std.mem.writeInt(u32, buf[off..][0..4], out_px, .little);
+                }
+            }
+        },
+        18 => { // RGBA8888_Premultiplied
+            var y: usize = 0;
+            while (y < h) : (y += 1) {
+                const row = y * src_stride;
+                var x: usize = 0;
+                while (x < w) : (x += 1) {
+                    const off = row + x * 4;
+                    var r: u32 = buf[off + 0];
+                    var g: u32 = buf[off + 1];
+                    var b: u32 = buf[off + 2];
+                    const alpha: u32 = buf[off + 3];
+                    if (alpha != 0 and alpha != 255) {
+                        r = @min(255, (r * 255 + alpha / 2) / alpha);
+                        g = @min(255, (g * 255 + alpha / 2) / alpha);
+                        b = @min(255, (b * 255 + alpha / 2) / alpha);
+                    }
+                    buf[off + 0] = @intCast(b);
+                    buf[off + 1] = @intCast(g);
+                    buf[off + 2] = @intCast(r);
+                    buf[off + 3] = @intCast(alpha);
+                }
+            }
+        },
+        25, 26 => { // RGBX64 / RGBA64, 8 -> 4 bpp forward.
+            var y: usize = 0;
+            while (y < h) : (y += 1) {
+                const srow = y * src_stride;
+                const drow = y * dst_stride;
+                var x: usize = 0;
+                while (x < w) : (x += 1) {
+                    const so = srow + x * 8;
+                    const doff = drow + x * 4;
+                    const r16 = std.mem.readInt(u16, buf[so..][0..2], .little);
+                    const g16 = std.mem.readInt(u16, buf[so + 2 ..][0..2], .little);
+                    const b16 = std.mem.readInt(u16, buf[so + 4 ..][0..2], .little);
+                    const a16 = std.mem.readInt(u16, buf[so + 6 ..][0..2], .little);
+                    buf[doff + 0] = scale16to8(b16);
+                    buf[doff + 1] = scale16to8(g16);
+                    buf[doff + 2] = scale16to8(r16);
+                    buf[doff + 3] = if (format == 25) 255 else scale16to8(a16);
+                }
+            }
+        },
+        27 => { // RGBA64_Premultiplied, 8 -> 4 bpp forward.
+            var y: usize = 0;
+            while (y < h) : (y += 1) {
+                const srow = y * src_stride;
+                const drow = y * dst_stride;
+                var x: usize = 0;
+                while (x < w) : (x += 1) {
+                    const so = srow + x * 8;
+                    const doff = drow + x * 4;
+                    var r: u64 = std.mem.readInt(u16, buf[so..][0..2], .little);
+                    var g: u64 = std.mem.readInt(u16, buf[so + 2 ..][0..2], .little);
+                    var b: u64 = std.mem.readInt(u16, buf[so + 4 ..][0..2], .little);
+                    const alpha: u64 = std.mem.readInt(u16, buf[so + 6 ..][0..2], .little);
+                    if (alpha != 0 and alpha != 65535) {
+                        r = @min(65535, (r * 65535 + alpha / 2) / alpha);
+                        g = @min(65535, (g * 65535 + alpha / 2) / alpha);
+                        b = @min(65535, (b * 65535 + alpha / 2) / alpha);
+                    }
+                    buf[doff + 0] = scale16to8(@intCast(b));
+                    buf[doff + 1] = scale16to8(@intCast(g));
+                    buf[doff + 2] = scale16to8(@intCast(r));
+                    buf[doff + 3] = scale16to8(@intCast(alpha));
+                }
+            }
+        },
+        13 => { // RGB888 -> BGRA, expanding, backward.
+            var y = h;
+            while (y > 0) {
+                y -= 1;
+                var x = w;
+                while (x > 0) {
+                    x -= 1;
+                    const so = y * src_stride + x * 3;
+                    const r = buf[so + 0];
+                    const g = buf[so + 1];
+                    const b = buf[so + 2];
+                    const doff = y * dst_stride + x * 4;
+                    buf[doff + 0] = b;
+                    buf[doff + 1] = g;
+                    buf[doff + 2] = r;
+                    buf[doff + 3] = 255;
+                }
+            }
+        },
+        29 => { // BGR888 -> BGRA, expanding, backward.
+            var y = h;
+            while (y > 0) {
+                y -= 1;
+                var x = w;
+                while (x > 0) {
+                    x -= 1;
+                    const so = y * src_stride + x * 3;
+                    const b = buf[so + 0];
+                    const g = buf[so + 1];
+                    const r = buf[so + 2];
+                    const doff = y * dst_stride + x * 4;
+                    buf[doff + 0] = b;
+                    buf[doff + 1] = g;
+                    buf[doff + 2] = r;
+                    buf[doff + 3] = 255;
+                }
+            }
+        },
+        28 => { // Grayscale16 -> BGRA, expanding, backward.
+            var y = h;
+            while (y > 0) {
+                y -= 1;
+                var x = w;
+                while (x > 0) {
+                    x -= 1;
+                    const so = y * src_stride + x * 2;
+                    const gray = scale16to8(std.mem.readInt(u16, buf[so..][0..2], .little));
+                    const doff = y * dst_stride + x * 4;
+                    buf[doff + 0] = gray;
+                    buf[doff + 1] = gray;
+                    buf[doff + 2] = gray;
+                    buf[doff + 3] = 255;
+                }
+            }
+        },
+        else => return Error.CaptureFailed,
+    }
 }
