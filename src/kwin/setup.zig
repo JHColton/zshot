@@ -5,6 +5,14 @@
 //! file's Exec and requires `X-KDE-DBUS-Restricted-Interfaces` to include
 //! org.kde.KWin.ScreenShot2. Without it KWin replies with
 //! `org.kde.KWin.ScreenShot2.Error.NoAuthorized`.
+//!
+//! The entry must stay visible (`NoDisplay=false`) and advertise a default
+//! shortcut (`X-KDE-Shortcuts`): KWin's global-shortcut daemon and the
+//! Shortcuts KCM discover application `_launch` actions by scanning visible
+//! services. A `NoDisplay=true` entry never becomes an active service
+//! component, and users end up binding the shortcut to a hand-made copy of
+//! the file (e.g. zshot.desktop.desktop) whose Exec points at the copy
+//! itself — which silently does nothing when the key is pressed.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -59,9 +67,11 @@ pub fn install(a: std.mem.Allocator) Error!Installed {
         \\Comment=Fast Wayland region screenshot for KDE Plasma
         \\Exec={s}{s}{s}
         \\Icon=accessories-screenshot
+        \\Categories=Graphics;
         \\Terminal=false
-        \\NoDisplay=true
+        \\NoDisplay=false
         \\StartupNotify=false
+        \\X-KDE-Shortcuts=Print
         \\X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2;
         \\
     , .{ if (quoted) "\"" else "", exe, if (quoted) "\"" else "" });
@@ -82,6 +92,14 @@ pub fn install(a: std.mem.Allocator) Error!Installed {
         csys.unlinkQuiet(tmp_path_z.ptr);
         return Error.RenameFailed;
     };
+
+    // Best-effort: refresh KDE's service cache so KWin's shortcut registry
+    // picks the entry up now (and creates an active _launch component when
+    // a shortcut is assigned), instead of requiring a manual
+    // `kbuildsycoca6` or re-login. Missing/failing binary is harmless:
+    // kded rebuilds the cache on directory changes and at login.
+    const rebuild_args = [_][*:0]const u8{"kbuildsycoca6"};
+    csys.spawnAndWait(&rebuild_args);
 
     return .{ .desktop_path = desktop_path, .exe_path = exe };
 }

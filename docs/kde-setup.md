@@ -39,27 +39,38 @@ declares the restricted interface. On KWin 6.7.x the check is:
 Type=Application
 Name=zshot
 Exec=/home/you/.local/bin/zshot
-NoDisplay=true
+Categories=Graphics;
+NoDisplay=false
+X-KDE-Shortcuts=Print
 X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2;
 ```
 
+`NoDisplay=false` and `X-KDE-Shortcuts` are load-bearing, not cosmetic:
+KWin's global-shortcut daemon and the Shortcuts KCM discover application
+launch actions by scanning *visible* services that advertise a shortcut.
+With `NoDisplay=true` the entry never becomes an active `_launch`
+component, and the workaround people reach for — copying the file
+(e.g. `zshot.desktop.desktop`) and binding the key to the copy — fails
+silently, because the copy's `Exec=` points at the `.desktop` file itself.
+
 It uses the canonical path of the running binary, so run it **after** installing
-or moving zshot. KDE's service cache normally picks the file up immediately; if
-not, run `kbuildsycoca6` or log out/in.
+or moving zshot. `--setup` runs `kbuildsycoca6` on a best-effort basis so
+the service cache (and KWin's shortcut registry) picks the file up
+immediately; if not, run `kbuildsycoca6` or log out/in.
 
 Without the desktop file, KWin returns
 `org.kde.KWin.ScreenShot2.Error.NoAuthorized` and zshot prints instructions.
 
 ## Shortcut
 
-System Settings → Keyboard → Shortcuts → Custom → **Edit… → New…**:
-
-- Name: zshot
-- Command: the absolute path printed by `zshot --setup`
-  (e.g. `/home/you/.local/bin/zshot`)
-- Trigger: e.g. `Meta+Shift+S`
+System Settings → Keyboard → Shortcuts → **Applications → zshot**, then set
+its trigger (e.g. `Print`, the default advertised in the `.desktop` file,
+or `Meta+Shift+S`). Bind it to the `zshot.desktop` entry installed by
+`--setup` — do not copy that file and bind the key to the copy.
 
 This is a real global shortcut, so it works without keeping a terminal open.
+(A Custom shortcut running the absolute path printed by `zshot --setup`
+also works, but the Applications binding reuses the one installed entry.)
 
 Variants (each gets its own shortcut if you like):
 

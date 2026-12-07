@@ -424,8 +424,10 @@ fn runSetup(a: std.mem.Allocator) u8 {
     log.info("  Exec={s}", .{result.exe_path});
     log.info("", .{});
     log.info("Next: bind zshot to a shortcut", .{});
-    log.info("  System Settings -> Keyboard -> Shortcuts -> Custom -> Edit -> New...", .{});
-    log.info("  Command: {s}", .{result.exe_path});
+    log.info("  System Settings -> Keyboard -> Shortcuts -> Applications -> zshot", .{});
+    log.info("  then set its trigger (e.g. Print).", .{});
+    log.info("  Bind it to the zshot entry installed above; do not copy", .{});
+    log.info("  zshot.desktop or bind the key to a copy of it.", .{});
     log.info("", .{});
     log.info("If KWin still reports NoAuthorized, run `kbuildsycoca6` (or log out/in).", .{});
     log.info("After moving the zshot binary, re-run `zshot --setup`.", .{});

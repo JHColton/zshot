@@ -105,11 +105,11 @@ Verify the saved PNG opens and has the exact dimensions shown in the badge.
 
 ## 7. Bind a global shortcut
 
-System Settings → Keyboard → Shortcuts → Custom → **Edit → New…**:
+System Settings → Keyboard → Shortcuts → **Applications → zshot**:
 
-- Name: `zshot`
-- Command: the absolute path printed by `./zshot --setup` (e.g. `/home/you/.local/bin/zshot`)
-- Trigger: whatever you like (e.g. Meta+Shift+S)
+- Trigger: whatever you like (e.g. Print, or Meta+Shift+S)
+- Bind it to the `zshot.desktop` entry installed by `./zshot --setup`;
+  do not copy that file and bind the key to the copy
 
 Press it. The overlay should appear without a permission dialog.
 

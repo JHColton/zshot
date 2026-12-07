@@ -89,8 +89,10 @@ zshot --selftest     # should report: selftest: OK
 moving or rebuilding the binary to a different path. If KWin still refuses,
 run `kbuildsycoca6` or log out and back in.
 
-Bind a shortcut: **System Settings → Keyboard → Shortcuts → Custom → New…**,
-command `~/.local/bin/zshot` (or the absolute path printed by `--setup`).
+Bind a shortcut: **System Settings → Keyboard → Shortcuts → Applications →
+zshot**, then set its trigger (e.g. `Print`). Bind it to the entry installed
+by `--setup`; do not copy `zshot.desktop` and bind the key to the copy —
+that copy's `Exec=` points at a `.desktop` file and silently does nothing.
 Re-run `--setup` after moving or rebuilding the binary, since KWin authorizes
 the `.desktop` Exec path, not the process name.
 
