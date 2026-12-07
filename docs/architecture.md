@@ -7,7 +7,7 @@ hotkey
   ├─ Wayland connect, registry, outputs (xdg-output names/logical sizes), seat
   ├─ capture every output via KWin ScreenShot2 (org.kde.KWin.ScreenShot2)
   │     D-Bus call returns { width, height, stride, format, scale, screen }
-  │     pixels are drained from a pipe into a memfd (wl_shm)
+  │     pixels are drained from a pipe into a memfd (wl_shm), no heap copy
   ├─ one fullscreen xdg_toplevel per output (set_fullscreen(output))
   │     parent surface = frozen frame (wp_viewport: full buffer → logical size)
   │     canvas subsurface (full logical ARGB):
@@ -76,7 +76,7 @@ process exits. Notifications are sent only after the overlay is gone.
 | `src/ui/overlay.zig` | overlay windows, dim/hole canvas, chrome, selection state machine |
 | `src/ui/selection.zig` | drag normalization, clamping, logical→pixel mapping |
 | `src/ui/badge.zig`, `font.zig` | size readout with the public-domain 8×8 font |
-| `src/img/png.zig` | PNG encoder (std.compress.flate zlib) |
+| `src/img/png.zig` | PNG encoder (std.compress.flate zlib, adaptive Sub/Up/None row filters) |
 | `src/actions.zig` | save directory/filename/collision/atomic write, notify-send |
 | `src/config.zig` | INI config, action resolution |
 | `tools/protogen` | protocol XML → Zig metadata (build-time host tool) |
@@ -103,7 +103,11 @@ thread starts, so after `sd_bus_call` returns we simply read until
 RGB32/ARGB32) are used directly; 16/17/18 (RGBX8888/RGBA8888), 25/26/27
 (RGBX64/RGBA64), 13/29 (RGB888/BGR888) and 28 (Grayscale16) are converted to
 8-bit BGRA once after capture. Stride is validated against the real
-bytes-per-pixel, which matters on 10-bit outputs.
+bytes-per-pixel, which matters on 10-bit outputs. Conversion happens in
+place in the destination buffer (the overlay's wl_shm pool, or a heap
+buffer for non-overlay captures): forward for same/shrink formats,
+backward for expanding ones, with per-format specialized loops and a
+comptime LUT for the 16→8-bit rounding.
 
 **Hole-canvas overlay.** A static parent plus one dim/hole canvas keeps the
 selection visual identical while making drag updates proportional to movement,

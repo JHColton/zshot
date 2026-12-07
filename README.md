@@ -63,8 +63,8 @@ for the tested two-monitor setup (4K/10-bit at 1.75× + 1080p):
 | --- | --- |
 | 1080p only, overlay up | ~20–25 MiB RSS |
 | 4K only, overlay up | ~48–55 MiB RSS |
-| Both monitors, overlay up | ~65–75 MiB RSS (~58 MiB of shm buffers) |
-| Peak while freezing/copying frames | ~90–100 MiB |
+| Both monitors, overlay up | ~62 MiB RSS measured (frames live only in the ~58 MiB of shm buffers) |
+| Peak while freezing/copying frames | ≈ overlay steady state (capture drains straight into the shm pool — no transient second frame copy) |
 | Full-screen 4K PNG encode (brief) | +10–30 MiB |
 | Clipboard owner after release | ~10–20 MiB (overlay pools are released before fork) |
 
