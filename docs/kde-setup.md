@@ -41,7 +41,7 @@ Name=zshot
 GenericName=Screenshot Tool
 Comment=Fast Wayland region screenshot for KDE Plasma
 Exec=/home/you/.local/bin/zshot
-Icon=accessories-screenshot
+Icon=zshot
 Categories=Graphics;
 Terminal=false
 NoDisplay=false
@@ -59,9 +59,13 @@ component, and the workaround people reach for — copying the file
 silently, because the copy's `Exec=` points at the `.desktop` file itself.
 
 It uses the canonical path of the running binary, so run it **after** installing
-or moving zshot. `--setup` runs `kbuildsycoca6` on a best-effort basis so
-the service cache (and KWin's shortcut registry) picks the file up
-immediately; if not, run `kbuildsycoca6` or log out/in.
+or moving zshot. `--setup` also installs the application icon (an embedded
+256×256 PNG) to `icons/hicolor/256x256/apps/zshot.png` under the same data
+home, and runs `kbuildsycoca6` / `gtk-update-icon-cache` on a best-effort
+basis so the service cache (and KWin's shortcut registry) and icon cache pick
+the files up immediately; if not, run `kbuildsycoca6` or log out/in. Prefix
+installs (`zig build install --prefix ...`) additionally install the full
+16–512px icon set from `assets/icons/`.
 
 Without the desktop file, KWin returns
 `org.kde.KWin.ScreenShot2.Error.NoAuthorized` and zshot prints instructions.

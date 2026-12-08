@@ -96,7 +96,7 @@ clipboard fork.
 | `src/kwin/bus.zig` | backend interface for ScreenShot2 (mockable) |
 | `src/kwin/sd_bus.zig` | minimal sd-bus wrapper loaded with dlopen; message building/parsing |
 | `src/kwin/screenshooter.zig` | pipe capture, stride/format validation, conversion to BGRA8 |
-| `src/kwin/setup.zig` | `.desktop` authorization installer |
+| `src/kwin/setup.zig` | `.desktop` authorization + embedded-icon installer |
 | `src/ui/overlay.zig` | overlay windows, dim/hole canvas, chrome, selection state machine |
 | `src/ui/selection.zig` | drag normalization, clamping, logical→pixel mapping |
 | `src/ui/badge.zig`, `font.zig` | size readout with the public-domain 8×8 font |

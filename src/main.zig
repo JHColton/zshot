@@ -423,6 +423,7 @@ fn runSetup(a: std.mem.Allocator) u8 {
 
     log.info("installed {s}", .{result.desktop_path});
     log.info("  Exec={s}", .{result.exe_path});
+    log.info("installed icon {s}", .{result.icon_path});
     log.info("", .{});
     log.info("Next: bind zshot to a shortcut", .{});
     log.info("  System Settings -> Keyboard -> Shortcuts -> Applications -> zshot", .{});

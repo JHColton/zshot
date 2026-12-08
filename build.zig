@@ -63,6 +63,18 @@ pub fn build(b: *std.Build) void {
     const exe = b.addExecutable(.{ .name = "zshot", .root_module = exe_mod });
     b.installArtifact(exe);
 
+    // Application icon set (generated from assets/icons/zshot-master.webp).
+    // Installed alongside the binary so `zig build install --prefix ...`
+    // produces a complete prefix; --setup also installs the embedded
+    // 256px icon for manual binary-only installs.
+    const icon_sizes = [_]u32{ 16, 24, 32, 48, 64, 128, 256, 512 };
+    for (icon_sizes) |size| {
+        b.installFile(
+            b.fmt("assets/icons/hicolor/{d}x{d}/apps/zshot.png", .{ size, size }),
+            b.fmt("share/icons/hicolor/{d}x{d}/apps/zshot.png", .{ size, size }),
+        );
+    }
+
     // Unit tests run on the build host. They exercise portable modules
     // (wire format, selection math, PNG, config, mocked KWin D-Bus calls).
     const test_mod = b.createModule(.{

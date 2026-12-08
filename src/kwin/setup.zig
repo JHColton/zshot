@@ -13,6 +13,12 @@
 //! component, and users end up binding the shortcut to a hand-made copy of
 //! the file (e.g. zshot.desktop.desktop) whose Exec points at the copy
 //! itself — which silently does nothing when the key is pressed.
+//!
+//! The same command installs the application icon (`Icon=zshot`) from an
+//! embedded 256×256 PNG, so the manual binary-only install flow documented
+//! in the README produces a complete desktop integration without needing
+//! the separate icon asset files (those are installed by `zig build
+//! install` for prefix/system installs).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -32,7 +38,16 @@ pub const Error = error{
 pub const Installed = struct {
     desktop_path: []u8,
     exe_path: []u8,
+    icon_path: []u8,
 };
+
+/// 256×256 PNG installed to icons/hicolor/256x256/apps/zshot.png. Embedded
+/// (64 KiB) rather than shipped as a sidecar so `--setup` stays
+/// self-contained; KDE scales it for other sizes. This copy must stay
+/// byte-identical to assets/icons/hicolor/256x256/apps/zshot.png (the
+/// install set generated from assets/icons/zshot-master.webp); @embedFile
+/// cannot reach outside the src/ package root, hence the duplicate.
+const icon_png = @embedFile("zshot-icon-256.png");
 
 pub fn install(a: std.mem.Allocator) Error!Installed {
     if (comptime builtin.os.tag != .linux) return Error.Unsupported;
@@ -53,6 +68,14 @@ pub fn install(a: std.mem.Allocator) Error!Installed {
 
     try mkdirsPath(a, apps_dir);
 
+    const icons_dir = try std.fmt.allocPrint(a, "{s}/icons/hicolor/256x256/apps", .{base});
+    errdefer a.free(icons_dir);
+    try mkdirsPath(a, icons_dir);
+    const icon_path = try std.fmt.allocPrint(a, "{s}/zshot.png", .{icons_dir});
+    errdefer a.free(icon_path);
+
+    try writeFileAtomic(a, icon_path, icon_png);
+
     const desktop_path = try std.fmt.allocPrint(a, "{s}/zshot.desktop", .{apps_dir});
     errdefer a.free(desktop_path);
     const desktop_path_z = try a.dupeSentinel(u8, desktop_path, 0);
@@ -66,7 +89,7 @@ pub fn install(a: std.mem.Allocator) Error!Installed {
         \\GenericName=Screenshot Tool
         \\Comment=Fast Wayland region screenshot for KDE Plasma
         \\Exec={s}{s}{s}
-        \\Icon=accessories-screenshot
+        \\Icon=zshot
         \\Categories=Graphics;
         \\Terminal=false
         \\NoDisplay=false
@@ -77,31 +100,47 @@ pub fn install(a: std.mem.Allocator) Error!Installed {
     , .{ if (quoted) "\"" else "", exe, if (quoted) "\"" else "" });
     defer a.free(content);
 
-    const tmp_path = try std.fmt.allocPrint(a, "{s}.tmp", .{desktop_path});
-    defer a.free(tmp_path);
-    const tmp_path_z = try a.dupeSentinel(u8, tmp_path, 0);
-    defer a.free(tmp_path_z);
+    try writeFileAtomic(a, desktop_path, content);
 
-    const fd = csys.createFile(tmp_path_z.ptr, 0o644) catch return Error.OpenFailed;
-    defer csys.close(fd);
-    csys.writeFd(fd, content) catch {
-        csys.unlinkQuiet(tmp_path_z.ptr);
-        return Error.WriteFailed;
-    };
-    csys.rename(tmp_path_z.ptr, desktop_path_z.ptr) catch {
-        csys.unlinkQuiet(tmp_path_z.ptr);
-        return Error.RenameFailed;
-    };
+    // Best-effort cache refreshes so the entry (and icon) are usable now
+    // instead of requiring a manual rebuild or re-login: KDE's service
+    // cache (for KWin's shortcut registry's active _launch component) and
+    // the GTK icon cache. Missing/failing binaries are harmless: kded
+    // rebuilds its cache on directory changes and at login, and the icon
+    // cache rebuilds likewise.
+    const theme_dir = try std.fmt.allocPrint(a, "{s}/icons/hicolor", .{base});
+    defer a.free(theme_dir);
+    const theme_dir_z = try a.dupeSentinel(u8, theme_dir, 0);
+    defer a.free(theme_dir_z);
+    const icon_cache_args = [_][*:0]const u8{ "gtk-update-icon-cache", "-f", "-t", theme_dir_z.ptr };
+    csys.spawnAndWait(&icon_cache_args);
 
-    // Best-effort: refresh KDE's service cache so KWin's shortcut registry
-    // picks the entry up now (and creates an active _launch component when
-    // a shortcut is assigned), instead of requiring a manual
-    // `kbuildsycoca6` or re-login. Missing/failing binary is harmless:
-    // kded rebuilds the cache on directory changes and at login.
     const rebuild_args = [_][*:0]const u8{"kbuildsycoca6"};
     csys.spawnAndWait(&rebuild_args);
 
-    return .{ .desktop_path = desktop_path, .exe_path = exe };
+    return .{ .desktop_path = desktop_path, .exe_path = exe, .icon_path = icon_path };
+}
+
+/// Write `contents` to `path` via a sibling temp file + rename, so a
+/// concurrent reader never sees a partial file.
+fn writeFileAtomic(a: std.mem.Allocator, path: []const u8, contents: []const u8) Error!void {
+    const tmp_path = try std.fmt.allocPrint(a, "{s}.tmp", .{path});
+    defer a.free(tmp_path);
+    const tmp_path_z = try a.dupeSentinel(u8, tmp_path, 0);
+    defer a.free(tmp_path_z);
+    const path_z = try a.dupeSentinel(u8, path, 0);
+    defer a.free(path_z);
+
+    const fd = csys.createFile(tmp_path_z.ptr, 0o644) catch return Error.OpenFailed;
+    defer csys.close(fd);
+    csys.writeFd(fd, contents) catch {
+        csys.unlinkQuiet(tmp_path_z.ptr);
+        return Error.WriteFailed;
+    };
+    csys.rename(tmp_path_z.ptr, path_z.ptr) catch {
+        csys.unlinkQuiet(tmp_path_z.ptr);
+        return Error.RenameFailed;
+    };
 }
 
 fn mkdirsPath(a: std.mem.Allocator, path: []const u8) Error!void {

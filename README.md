@@ -17,16 +17,18 @@ Requires Fedora 45 KDE Plasma 6 on Wayland. At runtime: glibc and
 ```sh
 zig build -Doptimize=ReleaseSafe   # add -Dtarget=aarch64-linux-gnu.2.39 to cross-compile
 install -Dm755 zig-out/bin/zshot ~/.local/bin/zshot
-zshot --setup        # installs ~/.local/share/applications/zshot.desktop
+zshot --setup        # installs the .desktop entry + app icon
 zshot --selftest     # should report: selftest: OK
 ```
 
-The binary is a single ~0.55 MB stripped executable; no libwayland/GTK/Qt/PipeWire.
+The binary is a single ~0.63 MB stripped executable (including the embedded
+app icon); no libwayland/GTK/Qt/PipeWire.
 
 KWin only accepts captures from executables declared in a `.desktop` file.
 `--setup` writes that file (canonical `Exec=` path for the running binary,
 `X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2`, visible entry
-advertising `X-KDE-Shortcuts=Print`) and refreshes KDE's service cache.
+advertising `X-KDE-Shortcuts=Print`), installs the app icon, and refreshes
+KDE's caches.
 Re-run it after moving/rebuilding the binary. Details:
 [docs/kde-setup.md](docs/kde-setup.md).
 
