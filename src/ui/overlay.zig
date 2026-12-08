@@ -32,12 +32,23 @@ pub const Config = struct {
     demo: bool = false,
 };
 
-pub const Result = struct {
-    output: *wlclient.Output,
-    frame: *screenshooter.Frame,
-    rect: selection.Rect, // logical surface coordinates
-    mods: u32,
-    serial: u32,
+pub const Result = union(enum) {
+    /// Selection fully inside one output: crop that frame directly.
+    single: struct {
+        output: *wlclient.Output,
+        frame: *screenshooter.Frame,
+        rect: selection.Rect, // logical coordinates on that output
+        mods: u32,
+        serial: u32,
+    },
+    /// Selection spanning outputs (or extending into dead space between
+    /// them): rect is in global logical coordinates; the caller stitches
+    /// the intersected outputs (see img/stitch.zig).
+    span: struct {
+        rect: selection.Rect,
+        mods: u32,
+        serial: u32,
+    },
 };
 
 pub const Error = error{
@@ -139,11 +150,14 @@ pub const App = struct {
     frames: std.ArrayList(*screenshooter.Frame) = .empty,
 
     pointer: Pointer = .{},
+    /// Pointer position in global logical coordinates (output origin +
+    /// surface-local), tracked across outputs so a drag can span them.
+    /// `pointer` above stays surface-local for the focused surface.
+    virtual_pointer: Point = .{},
     keyboard: Keyboard = .{},
+    /// Overlay where the current drag started (pacing/frame-callback anchor).
     drag: ?*Overlay = null,
-    drag_start: Point = .{},
-    prev_rect: selection.Rect = .{},
-    prev_ptr: Point = .{},
+    drag_start_virtual: Point = .{},
     cursor_device: ?u32 = null,
 
     result: ?Result = null,
@@ -521,20 +535,70 @@ fn setPosition(app: *App, child: *Child, x: i32, y: i32) void {
     child.pos_y = y;
 }
 
-fn currentRect(app: *App) selection.Rect {
-    const ov = app.drag orelse return .{};
-    if ((app.keyboard.mods & 1) != 0) {
-        return selection.clampRect(
-            selection.squareFrom(app.drag_start.x, app.drag_start.y, app.pointer.x, app.pointer.y),
-            ov.logical_w,
-            ov.logical_h,
-        );
+fn logicalRect(ov: *Overlay) selection.Rect {
+    return .{
+        .x = ov.output.logical_x,
+        .y = ov.output.logical_y,
+        .w = ov.logical_w,
+        .h = ov.logical_h,
+    };
+}
+
+/// Union of all overlay logical rects (the clamp target for a drag).
+fn outputBounds(app: *App) selection.Rect {
+    var min_x: i32 = std.math.maxInt(i32);
+    var min_y: i32 = std.math.maxInt(i32);
+    var max_x: i32 = std.math.minInt(i32);
+    var max_y: i32 = std.math.minInt(i32);
+    var any = false;
+    for (app.overlays.items) |ov| {
+        const r = logicalRect(ov);
+        if (r.isEmpty()) continue;
+        any = true;
+        min_x = @min(min_x, r.x);
+        min_y = @min(min_y, r.y);
+        max_x = @max(max_x, r.x + r.w);
+        max_y = @max(max_y, r.y + r.h);
     }
-    return selection.clampRect(
-        selection.normalize(app.drag_start.x, app.drag_start.y, app.pointer.x, app.pointer.y),
-        ov.logical_w,
-        ov.logical_h,
-    );
+    if (!any) return .{};
+    return .{ .x = min_x, .y = min_y, .w = max_x - min_x, .h = max_y - min_y };
+}
+
+/// Highest frame scale (device px per logical px) across all outputs —
+/// the common scale a spanning selection is stitched at.
+fn maxScale(app: *App) f64 {
+    var s: f64 = 1;
+    for (app.overlays.items) |ov| {
+        if (ov.logical_w > 0) {
+            s = @max(s, ov.scaleX());
+        }
+    }
+    return s;
+}
+
+/// Global selection rect, clamped to the union of all outputs. For a
+/// within-one-output drag this is exactly the old per-output rect.
+fn currentRect(app: *App) selection.Rect {
+    if (app.drag == null) return .{};
+    const r = if ((app.keyboard.mods & 1) != 0)
+        selection.squareFrom(app.drag_start_virtual.x, app.drag_start_virtual.y, app.virtual_pointer.x, app.virtual_pointer.y)
+    else
+        selection.normalize(app.drag_start_virtual.x, app.drag_start_virtual.y, app.virtual_pointer.x, app.virtual_pointer.y);
+    return selection.intersect(r, outputBounds(app));
+}
+
+/// Intersection of a global rect with one output, in surface-local coords.
+fn localRect(ov: *Overlay, grect: selection.Rect) selection.Rect {
+    const i = selection.intersect(grect, logicalRect(ov));
+    if (i.isEmpty()) return .{};
+    return selection.translated(i, -ov.output.logical_x, -ov.output.logical_y);
+}
+
+fn localPointer(app: *App, ov: *Overlay) Point {
+    return .{
+        .x = app.virtual_pointer.x - ov.output.logical_x,
+        .y = app.virtual_pointer.y - ov.output.logical_y,
+    };
 }
 
 fn requestFrame(app: *App, ov: *Overlay) void {
@@ -572,26 +636,41 @@ fn onFrameDone(app: *App, id: u32, args: []const wire.Value) void {
 }
 
 fn refresh(app: *App) void {
-    const ov = app.drag orelse return;
+    const start_ov = app.drag orelse return;
     // Ask for the next presented frame before committing; the callback is the
     // pacing signal, so a 60 Hz and a 75 Hz output each refresh at their rate.
-    if (ov.frame_cb == null) requestFrame(app, ov);
-    const rect = currentRect(app);
-    ov.sel_rect = rect;
+    // The drag-start output anchors pacing; other outputs are committed with
+    // their damage each refresh and present on commit.
+    if (start_ov.frame_cb == null) requestFrame(app, start_ov);
+    const grect = currentRect(app);
+    const span = !selection.containsRect(logicalRect(start_ov), grect);
 
-    if (rect.isEmpty()) {
-        hideSelection(app, ov);
-    } else {
-        showSelection(app, ov, rect);
+    for (app.overlays.items) |ov| {
+        const local = localRect(ov, grect);
+        const prev = ov.sel_rect;
+        if (local.isEmpty() and prev.isEmpty()) continue;
+        if (local.isEmpty()) {
+            hideSelection(app, ov, prev);
+        } else {
+            const badge_px: ?selection.PixelRect = if (span and ov == start_ov) blk: {
+                const s = maxScale(app);
+                break :blk .{
+                    .x = 0,
+                    .y = 0,
+                    .w = @intFromFloat(@round(@as(f64, @floatFromInt(@max(grect.w, 0))) * s)),
+                    .h = @intFromFloat(@round(@as(f64, @floatFromInt(@max(grect.h, 0))) * s)),
+                };
+            } else null;
+            showSelection(app, ov, local, prev, badge_px, span and ov != start_ov);
+        }
+        ov.sel_rect = local;
+
+        // Subsurface moves/resizes are damaged by the compositor; the parent only
+        // needs a tiny damage to be presented and fire the frame callback.
+        damageRect(app, ov, .{ .x = 0, .y = 0, .w = 1, .h = 1 });
+        app.req(ov.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.commit, &.{});
     }
-
-    // Subsurface moves/resizes are damaged by the compositor; the parent only
-    // needs a tiny damage to be presented and fire the frame callback.
-    damageRect(app, ov, .{ .x = 0, .y = 0, .w = 1, .h = 1 });
-    app.req(ov.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.commit, &.{});
     app.flush();
-    app.prev_rect = rect;
-    app.prev_ptr = .{ .x = app.pointer.x, .y = app.pointer.y };
 }
 
 const CanvasColor = struct { b: u8, g: u8, r: u8, a: u8 };
@@ -699,8 +778,8 @@ fn restoreChrome(app: *App, ov: *Overlay, r: selection.Rect, sel: selection.Rect
     }
 }
 
-fn hideSelection(app: *App, ov: *Overlay) void {
-    paintSelection(app, ov, app.prev_rect, .{});
+fn hideSelection(app: *App, ov: *Overlay, prev_rect: selection.Rect) void {
+    paintSelection(app, ov, prev_rect, .{});
     for (ov.canvas_old_border) |r| {
         canvasFill(ov, r, dimColor(app));
         canvasDamage(app, ov, r);
@@ -716,7 +795,7 @@ fn hideSelection(app: *App, ov: *Overlay) void {
     app.req(ov.badge.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.commit, &.{});
 }
 
-fn showSelection(app: *App, ov: *Overlay, rect: selection.Rect) void {
+fn showSelection(app: *App, ov: *Overlay, rect: selection.Rect, prev_rect: selection.Rect, badge_px: ?selection.PixelRect, hide_badge: bool) void {
     const pr = selection.mapToPixels(rect, ov.logical_w, ov.logical_h, ov.frame.width, ov.frame.height) orelse return;
 
     const bw = @max(app.cfg.border_width, 1);
@@ -726,13 +805,20 @@ fn showSelection(app: *App, ov: *Overlay, rect: selection.Rect) void {
         .{ .x = rect.x - bw, .y = rect.y, .w = bw, .h = rect.h }, // left
         .{ .x = rect.x + rect.w, .y = rect.y, .w = bw, .h = rect.h }, // right
     };
-    const vert = selection.Rect{ .x = app.pointer.x - @divTrunc(bw, 2), .y = 0, .w = bw, .h = ov.logical_h };
-    const horiz = selection.Rect{ .x = 0, .y = app.pointer.y - @divTrunc(bw, 2), .w = ov.logical_w, .h = bw };
+    const lp = localPointer(app, ov);
+    const vert: selection.Rect = if (lp.x >= 0 and lp.x < ov.logical_w)
+        .{ .x = lp.x - @divTrunc(bw, 2), .y = 0, .w = bw, .h = ov.logical_h }
+    else
+        .{};
+    const horiz: selection.Rect = if (lp.y >= 0 and lp.y < ov.logical_h)
+        .{ .x = 0, .y = lp.y - @divTrunc(bw, 2), .w = ov.logical_w, .h = bw }
+    else
+        .{};
     const cross = [2]selection.Rect{ vert, horiz };
 
     // Reveal/dim only the symmetric difference of the old and new selection;
     // this keeps the update proportional to the movement, not the area.
-    paintSelection(app, ov, app.prev_rect, rect);
+    paintSelection(app, ov, prev_rect, rect);
 
     for (ov.canvas_old_border) |r| restoreChrome(app, ov, r, rect);
     for (ov.canvas_old_cross) |r| restoreChrome(app, ov, r, rect);
@@ -752,9 +838,16 @@ fn showSelection(app: *App, ov: *Overlay, rect: selection.Rect) void {
     ov.canvas_old_cross = if (app.cfg.crosshair) cross else .{ .{}, .{} };
     app.req(ov.canvas.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.commit, &.{});
 
-    if (app.cfg.show_size) {
+    if (hide_badge) {
+        // Spanning drag: only the drag-start overlay shows the badge (with
+        // the stitched size); detach it everywhere else.
+        setAttached(app, ov.badge, null);
+        app.req(ov.badge.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.commit, &.{});
+    }
+    if (app.cfg.show_size and !hide_badge) {
+        const dims = badge_px orelse pr;
         var buf: [64]u8 = undefined;
-        const text = std.fmt.bufPrint(&buf, "{d} x {d}", .{ pr.w, pr.h }) catch return;
+        const text = std.fmt.bufPrint(&buf, "{d} x {d}", .{ dims.w, dims.h }) catch return;
         const ratio = ov.scaleX();
         const s: i32 = @max(1, @as(i32, @intFromFloat(@ceil(ratio))));
         if (s != ov.badge_scale or text.len != ov.badge_len or !std.mem.eql(u8, ov.badge_text[0..ov.badge_len], text)) {
@@ -956,21 +1049,32 @@ fn onPointer(app: *App, opcode: u16, args: []const wire.Value) void {
             app.pointer.surface = args[1].asObject();
             app.pointer.x = fixedToInt(args[2].asFixed() orelse return);
             app.pointer.y = fixedToInt(args[3].asFixed() orelse return);
+            if (app.pointer.surface) |surf| {
+                if (findBySurface(app, surf)) |ov| {
+                    app.virtual_pointer = .{
+                        .x = ov.output.logical_x + app.pointer.x,
+                        .y = ov.output.logical_y + app.pointer.y,
+                    };
+                }
+            }
             setCursor(app);
         }
     } else if (opcode == protocol.wl_pointer.Event.motion) {
         if (args.len >= 3) {
             const nx = fixedToInt(args[1].asFixed() orelse return);
             const ny = fixedToInt(args[2].asFixed() orelse return);
-            const ov = app.drag orelse {
-                app.pointer.x = nx;
-                app.pointer.y = ny;
-                return;
-            };
-            const p = selection.clampPoint(nx, ny, ov.logical_w, ov.logical_h);
-            app.pointer.x = p.x;
-            app.pointer.y = p.y;
-            markDirty(app, ov);
+            app.pointer.x = nx;
+            app.pointer.y = ny;
+            if (app.pointer.surface) |surf| {
+                if (findBySurface(app, surf)) |ov| {
+                    app.virtual_pointer = .{
+                        .x = ov.output.logical_x + nx,
+                        .y = ov.output.logical_y + ny,
+                    };
+                }
+            }
+            const drag_ov = app.drag orelse return;
+            markDirty(app, drag_ov);
         }
     } else if (opcode == protocol.wl_pointer.Event.button) {
         if (args.len >= 4) {
@@ -984,9 +1088,12 @@ fn onPointer(app: *App, opcode: u16, args: []const wire.Value) void {
                 app.drag = ov;
                 ov.dragging = true;
                 const p = selection.clampPoint(app.pointer.x, app.pointer.y, ov.logical_w, ov.logical_h);
-                app.drag_start = .{ .x = p.x, .y = p.y };
-                app.prev_rect = .{};
-                app.prev_ptr = .{ .x = app.pointer.x, .y = app.pointer.y };
+                app.drag_start_virtual = .{
+                    .x = ov.output.logical_x + p.x,
+                    .y = ov.output.logical_y + p.y,
+                };
+                app.virtual_pointer = app.drag_start_virtual;
+                for (app.overlays.items) |o| o.sel_rect = .{};
                 app.pointer.down = true;
                 setCursor(app);
                 markDirty(app, ov);
@@ -1003,7 +1110,7 @@ fn onPointer(app: *App, opcode: u16, args: []const wire.Value) void {
 
 fn finishDrag(app: *App) void {
     const ov = app.drag orelse return;
-    const rect = currentRect(app);
+    const rect = currentRect(app); // global logical coordinates
     app.drag = null;
     ov.dragging = false;
     app.pointer.down = false;
@@ -1013,13 +1120,21 @@ fn finishDrag(app: *App) void {
         app.cancelled = true;
         return;
     }
-    app.result = .{
-        .output = ov.output,
-        .frame = ov.frame,
-        .rect = rect,
-        .mods = app.keyboard.mods,
-        .serial = app.last_serial,
-    };
+    if (selection.containsRect(logicalRect(ov), rect)) {
+        app.result = .{ .single = .{
+            .output = ov.output,
+            .frame = ov.frame,
+            .rect = selection.translated(rect, -ov.output.logical_x, -ov.output.logical_y),
+            .mods = app.keyboard.mods,
+            .serial = app.last_serial,
+        } };
+    } else {
+        app.result = .{ .span = .{
+            .rect = rect,
+            .mods = app.keyboard.mods,
+            .serial = app.last_serial,
+        } };
+    }
 }
 
 fn onKeyboard(app: *App, opcode: u16, args: []const wire.Value) void {

@@ -17,7 +17,7 @@ hotkey
   │     badge subsurface (8×8 bitmap font, ARGB)
   ├─ pointer drag → logical rect, clamped to the output
   │     update only the changed selection/chrome bands
-  ├─ release → crop (device pixels) → PNG
+  ├─ release → crop (device pixels) → PNG, or stitch (spanning outputs)
   ├─ clipboard: wl_data_source (image/png) + fork; child serves after parent exit
   └─ save: atomic rename to <Pictures>/Screenshots
         └─ unmap overlay → destroy → wl_display roundtrip → notify
@@ -76,7 +76,9 @@ process exits. Notifications are sent only after the overlay is gone.
 | `src/ui/overlay.zig` | overlay windows, dim/hole canvas, chrome, selection state machine |
 | `src/ui/selection.zig` | drag normalization, clamping, logical→pixel mapping |
 | `src/ui/badge.zig`, `font.zig` | size readout with the public-domain 8×8 font |
-| `src/img/png.zig` | PNG encoder (std.compress.flate zlib, adaptive Sub/Up/None row filters) |
+| `src/img/png.zig` | PNG encoder (std.compress.flate zlib, adaptive Sub/Up/None row filters; RGB or RGBA) |
+| `src/img/stitch.zig` | Combine a cross-output selection into one BGRA canvas at the highest scale (Spectacle-style combined image; transparent pockets) |
+| `src/img/resample.zig` | BGRA region resampling (area-average down, bilinear up) for stitch segments |
 | `src/actions.zig` | save directory/filename/collision/atomic write, notify-send |
 | `src/config.zig` | INI config, action resolution |
 | `tools/protogen` | protocol XML → Zig metadata (build-time host tool) |

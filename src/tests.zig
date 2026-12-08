@@ -21,6 +21,8 @@ test {
 
 test {
     _ = @import("img/png.zig");
+    _ = @import("img/resample.zig");
+    _ = @import("img/stitch.zig");
 }
 
 test {

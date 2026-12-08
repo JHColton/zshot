@@ -1,7 +1,9 @@
-//! Minimal PNG encoder (8-bit RGB) built on std.compress.flate.
+//! Minimal PNG encoder (8-bit RGB/RGBA) built on std.compress.flate.
 //!
-//! Screenshots are opaque, so we emit color type 2 (truecolor, no alpha) which
-//! is smaller than RGBA and accepted by every clipboard consumer.
+//! Screenshots are opaque, so the default is color type 2 (truecolor, no
+//! alpha) which is smaller than RGBA and accepted by every clipboard
+//! consumer. `encodeBgraRegionRgba` emits color type 6 for images that
+//! contain transparency (multi-output stitches with pocket areas).
 //!
 //! Each scanline is filtered with whichever of Up/Sub/None gives the
 //! lowest sum of absolute signed bytes (the usual PNG heuristic). Paeth
@@ -19,7 +21,7 @@ const std = @import("std");
 
 pub const Error = error{ OutOfMemory, EncodeFailed };
 
-/// Encode a BGRA (little-endian ARGB32) region as PNG.
+/// Encode a BGRA (little-endian ARGB32) region as PNG (color type 2).
 /// `src_stride` is in bytes. The region must be inside the source image.
 pub fn encodeBgraRegion(
     a: std.mem.Allocator,
@@ -29,6 +31,33 @@ pub fn encodeBgraRegion(
     y: u32,
     w: u32,
     h: u32,
+) ![]u8 {
+    return encodeRegion(a, src, src_stride, x, y, w, h, false);
+}
+
+/// Like `encodeBgraRegion` but color type 6 (RGBA): alpha is preserved,
+/// which transparent (pocket) pixels in stitched multi-output images need.
+pub fn encodeBgraRegionRgba(
+    a: std.mem.Allocator,
+    src: []const u8,
+    src_stride: usize,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+) ![]u8 {
+    return encodeRegion(a, src, src_stride, x, y, w, h, true);
+}
+
+fn encodeRegion(
+    a: std.mem.Allocator,
+    src: []const u8,
+    src_stride: usize,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    include_alpha: bool,
 ) ![]u8 {
     if (w == 0 or h == 0) return Error.EncodeFailed;
     const bytes_per_px: usize = 4;
@@ -56,7 +85,8 @@ pub fn encodeBgraRegion(
         .level_4,
     );
 
-    const row_bytes = uw * 3;
+    const channels: usize = if (include_alpha) 4 else 3;
+    const row_bytes = uw * channels;
     const rgb = try a.alloc(u8, row_bytes);
     defer a.free(rgb);
     const prev = try a.alloc(u8, row_bytes);
@@ -76,16 +106,17 @@ pub fn encodeBgraRegion(
             const b = srow[i * 4 + 0];
             const g = srow[i * 4 + 1];
             const r = srow[i * 4 + 2];
-            rgb[i * 3 + 0] = r;
-            rgb[i * 3 + 1] = g;
-            rgb[i * 3 + 2] = b;
+            rgb[i * channels + 0] = r;
+            rgb[i * channels + 1] = g;
+            rgb[i * channels + 2] = b;
+            if (include_alpha) rgb[i * channels + 3] = srow[i * 4 + 3];
         }
 
         // Up first (repeated rows score ~0 and prune the rest via the
         // early-exit limit), then Sub, then None.
         var best_kind: Filter = .up;
         var best_score = filterUp(rgb, prev, best, std.math.maxInt(u64));
-        const sub_score = filterSub(rgb, cand, best_score);
+        const sub_score = filterSub(rgb, cand, best_score, channels);
         if (sub_score < best_score) {
             best_score = sub_score;
             best_kind = .sub;
@@ -115,7 +146,7 @@ pub fn encodeBgraRegion(
         std.mem.writeInt(u32, ihdr[0..4], w, .big);
         std.mem.writeInt(u32, ihdr[4..8], h, .big);
         ihdr[8] = 8; // bit depth
-        ihdr[9] = 2; // color type: truecolor
+        ihdr[9] = if (include_alpha) 6 else 2; // color type: RGBA / truecolor
         ihdr[10] = 0; // compression
         ihdr[11] = 0; // filter
         ihdr[12] = 0; // interlace
@@ -161,15 +192,15 @@ fn filterUp(rgb: []const u8, prev: []const u8, out: []u8, limit: u64) u64 {
 
 /// Sub-filter `rgb` into `out` (3 bytes/px: predictor is the byte 3 back),
 /// returning its heuristic score with the same early-exit contract.
-fn filterSub(rgb: []const u8, out: []u8, limit: u64) u64 {
+fn filterSub(rgb: []const u8, out: []u8, limit: u64, bpp: usize) u64 {
     var score: u64 = 0;
-    const head = @min(rgb.len, 3);
+    const head = @min(rgb.len, bpp);
     for (0..head) |i| {
         out[i] = rgb[i];
         score += @abs(@as(i8, @bitCast(rgb[i])));
         if (score >= limit) return score;
     }
-    for (rgb[3..], rgb[0 .. rgb.len - 3], out[3..]) |byte, left, *dest| {
+    for (rgb[bpp..], rgb[0 .. rgb.len - bpp], out[bpp..]) |byte, left, *dest| {
         const filtered = byte -% left;
         dest.* = filtered;
         score += @abs(@as(i8, @bitCast(filtered)));
@@ -224,7 +255,7 @@ test "encode a 2x2 bgra image" {
 
     // Inflate IDAT, unfilter, and check the RGB pixels round-trip. Row 1
     // scores best with Sub filtering (filter 1).
-    const decoded = try inflateAndUnfilter(a, png, 2, 2);
+    const decoded = try inflateAndUnfilter(a, png, 2, 2, 3);
     defer a.free(decoded.rgb);
     defer a.free(decoded.filters);
     try std.testing.expectEqualSlices(u8, &[_]u8{ 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255 }, decoded.rgb);
@@ -257,7 +288,7 @@ test "adaptive filters round-trip a gradient" {
     }
     const png = try encodeBgraRegion(a, src, w * 4, 0, 0, w, h);
     defer a.free(png);
-    const decoded = try inflateAndUnfilter(a, png, w, h);
+    const decoded = try inflateAndUnfilter(a, png, w, h, 3);
     defer a.free(decoded.rgb);
     defer a.free(decoded.filters);
     try std.testing.expectEqualSlices(u8, expected, decoded.rgb);
@@ -268,9 +299,22 @@ test "adaptive filters round-trip a gradient" {
     try std.testing.expect(any_filtered);
 }
 
+test "RGBA encode preserves alpha and uses color type 6" {
+    const a = std.testing.allocator;
+    // BGRA source: opaque red-ish, then fully transparent black.
+    const src = [_]u8{ 30, 20, 10, 40, 0, 0, 0, 0 };
+    const png = try encodeBgraRegionRgba(a, &src, 8, 0, 0, 2, 1);
+    defer a.free(png);
+    try std.testing.expectEqual(@as(u8, 6), png[25]); // IHDR color type
+    const decoded = try inflateAndUnfilter(a, png, 2, 1, 4);
+    defer a.free(decoded.rgb);
+    defer a.free(decoded.filters);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 10, 20, 30, 40, 0, 0, 0, 0 }, decoded.rgb);
+}
+
 /// Test helper: inflate the (single) IDAT chunk and undo PNG row filters.
 /// Caller owns both returned slices.
-fn inflateAndUnfilter(a: std.mem.Allocator, png: []const u8, w: usize, h: usize) !struct { rgb: []u8, filters: []u8 } {
+fn inflateAndUnfilter(a: std.mem.Allocator, png: []const u8, w: usize, h: usize, bpp: usize) !struct { rgb: []u8, filters: []u8 } {
     var off: usize = 8;
     var idat: ?[]const u8 = null;
     while (off + 12 <= png.len) {
@@ -284,7 +328,7 @@ fn inflateAndUnfilter(a: std.mem.Allocator, png: []const u8, w: usize, h: usize)
     }
     try std.testing.expect(idat != null);
 
-    const row_bytes = w * 3;
+    const row_bytes = w * bpp;
     const raw = try a.alloc(u8, (row_bytes + 1) * h);
     defer a.free(raw);
     var input = std.Io.Reader.fixed(idat.?);
@@ -303,9 +347,9 @@ fn inflateAndUnfilter(a: std.mem.Allocator, png: []const u8, w: usize, h: usize)
         const row = rgb[y * row_bytes ..][0..row_bytes];
         const prev_row = if (y == 0) &[_]u8{} else rgb[(y - 1) * row_bytes ..][0..row_bytes];
         for (row, raw_row[1..], 0..) |*dest, fbyte, i| {
-            const left: u8 = if (i >= 3) row[i - 3] else 0;
+            const left: u8 = if (i >= bpp) row[i - bpp] else 0;
             const up: u8 = if (prev_row.len == 0) 0 else prev_row[i];
-            const up_left: u8 = if (i >= 3 and prev_row.len != 0) prev_row[i - 3] else 0;
+            const up_left: u8 = if (i >= bpp and prev_row.len != 0) prev_row[i - bpp] else 0;
             const pred: u8 = switch (filt) {
                 0 => 0,
                 1 => left,

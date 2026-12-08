@@ -155,8 +155,12 @@ Shift/Ctrl modifiers.
 - **Freeze is an overlay, not a compositor freeze.** Capture happens before any
   window is mapped, then the frozen frame is shown. KWin may animate the
   fullscreen window briefly depending on your Plasma settings.
-- **Selection is limited to the monitor where the drag starts.** Multi-monitor
-  capture works, but a rectangle cannot span two outputs (v1).
+- **Selections can span outputs.** Like Spectacle, the rectangle is tracked in
+  global logical coordinates (real output offsets preserved): starting on the
+  smaller monitor truncates the taller one to the dragged band, and dead space
+  between outputs (where no monitor covers the rect) is transparent in the
+  result. Spanning images are stitched at the highest scale factor present,
+  so magnification is uniform across outputs.
 - **Clipboard owner is a forked child** (like `wl-copy`). It stays alive until
   the selection is replaced or ~5 minutes pass.
 - **10-bit/HDR outputs are converted to 8-bit sRGB for the PNG/clipboard.**

@@ -22,6 +22,30 @@ pub fn normalize(x0: i32, y0: i32, x1: i32, y1: i32) Rect {
     };
 }
 
+/// Intersection of two rects in the same coordinate space; empty (zeroed)
+/// when they do not overlap. Works with negative origins (outputs left of
+/// or above the primary have negative global logical coordinates).
+pub fn intersect(a: Rect, b: Rect) Rect {
+    const x0 = @max(a.x, b.x);
+    const y0 = @max(a.y, b.y);
+    const x1 = @min(a.x + a.w, b.x + b.w);
+    const y1 = @min(a.y + a.h, b.y + b.h);
+    if (x1 <= x0 or y1 <= y0) return .{};
+    return .{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 };
+}
+
+/// True when `inner` lies entirely within `outer` (shared edges count).
+pub fn containsRect(outer: Rect, inner: Rect) bool {
+    if (inner.isEmpty()) return false;
+    return inner.x >= outer.x and inner.y >= outer.y and
+        inner.x + inner.w <= outer.x + outer.w and
+        inner.y + inner.h <= outer.y + outer.h;
+}
+
+pub fn translated(r: Rect, dx: i32, dy: i32) Rect {
+    return .{ .x = r.x + dx, .y = r.y + dy, .w = r.w, .h = r.h };
+}
+
 pub fn clampRect(r: Rect, width: i32, height: i32) Rect {
     if (width <= 0 or height <= 0) return .{};
     var out = r;
@@ -125,6 +149,22 @@ test "mapToPixels clamps to the frame" {
     try std.testing.expectEqual(@as(u32, 990), r.x);
     try std.testing.expectEqual(@as(u32, 10), r.w);
     try std.testing.expectEqual(@as(u32, 10), r.h);
+}
+
+test "intersect overlapping, touching, and disjoint rects" {
+    try std.testing.expectEqual(Rect{ .x = 5, .y = 5, .w = 5, .h = 5 }, intersect(.{ .x = 0, .y = 0, .w = 10, .h = 10 }, .{ .x = 5, .y = 5, .w = 10, .h = 10 }));
+    // Negative origins (output left of the primary).
+    try std.testing.expectEqual(Rect{ .x = -5, .y = 0, .w = 5, .h = 8 }, intersect(.{ .x = -10, .y = 0, .w = 10, .h = 10 }, .{ .x = -5, .y = -2, .w = 10, .h = 10 }));
+    // Edge-touching is not overlap.
+    try std.testing.expect(intersect(.{ .x = 0, .y = 0, .w = 10, .h = 10 }, .{ .x = 10, .y = 0, .w = 10, .h = 10 }).isEmpty());
+    try std.testing.expect(intersect(.{ .x = 0, .y = 0, .w = 10, .h = 10 }, .{ .x = 0, .y = 20, .w = 10, .h = 10 }).isEmpty());
+}
+
+test "containsRect" {
+    try std.testing.expect(containsRect(.{ .x = 0, .y = 0, .w = 10, .h = 10 }, .{ .x = 0, .y = 0, .w = 10, .h = 10 }));
+    try std.testing.expect(containsRect(.{ .x = -10, .y = -5, .w = 20, .h = 20 }, .{ .x = -10, .y = 14, .w = 20, .h = 1 }));
+    try std.testing.expect(!containsRect(.{ .x = 0, .y = 0, .w = 10, .h = 10 }, .{ .x = 9, .y = 0, .w = 2, .h = 10 }));
+    try std.testing.expect(!containsRect(.{ .x = 0, .y = 0, .w = 10, .h = 10 }, .{}));
 }
 
 test "empty selections map to null" {

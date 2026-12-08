@@ -11,6 +11,7 @@ const sd_bus = @import("kwin/sd_bus.zig");
 const screenshooter = @import("kwin/screenshooter.zig");
 const setup = @import("kwin/setup.zig");
 const png = @import("img/png.zig");
+const stitch = @import("img/stitch.zig");
 const wlclient = @import("wl/client.zig");
 const clipboard = @import("wl/clipboard.zig");
 const overlay_mod = @import("ui/overlay.zig");
@@ -589,33 +590,89 @@ fn runOverlay(a: std.mem.Allocator, cli: Cli) u8 {
         log.err("no selection", .{});
         return 4;
     };
-    const pr = overlay_mod.selection.mapToPixels(
-        result.rect,
-        result.output.logical_w,
-        result.output.logical_h,
-        result.frame.width,
-        result.frame.height,
-    ) orelse {
-        log.err("empty selection", .{});
-        return 1;
+    const result_mods = switch (result) {
+        .single => |s| s.mods,
+        .span => |s| s.mods,
+    };
+    const result_serial = switch (result) {
+        .single => |s| s.serial,
+        .span => |s| s.serial,
     };
 
     const t0 = csys.nowMs();
-    const png_bytes = png.encodeBgraRegion(
-        a,
-        result.frame.pixels,
-        result.frame.stride,
-        pr.x,
-        pr.y,
-        pr.w,
-        pr.h,
-    ) catch {
-        log.err("PNG encoding failed", .{});
-        return 5;
+    var out_w: u32 = 0;
+    var out_h: u32 = 0;
+    const png_bytes: []u8 = switch (result) {
+        .single => |s| blk: {
+            const pr = overlay_mod.selection.mapToPixels(
+                s.rect,
+                s.output.logical_w,
+                s.output.logical_h,
+                s.frame.width,
+                s.frame.height,
+            ) orelse {
+                log.err("empty selection", .{});
+                return 1;
+            };
+            out_w = pr.w;
+            out_h = pr.h;
+            break :blk png.encodeBgraRegion(
+                a,
+                s.frame.pixels,
+                s.frame.stride,
+                pr.x,
+                pr.y,
+                pr.w,
+                pr.h,
+            ) catch {
+                log.err("PNG encoding failed", .{});
+                return 5;
+            };
+        },
+        .span => |s| blk: {
+            const tiles = a.alloc(stitch.Tile, app.overlays.items.len) catch {
+                log.err("out of memory building stitch tiles", .{});
+                return 5;
+            };
+            for (app.overlays.items, 0..) |ov, i| {
+                tiles[i] = .{
+                    .pixels = ov.frame.pixels,
+                    .stride = ov.frame.stride,
+                    .frame_w = ov.frame.width,
+                    .frame_h = ov.frame.height,
+                    .logical = .{
+                        .x = ov.output.logical_x,
+                        .y = ov.output.logical_y,
+                        .w = ov.logical_w,
+                        .h = ov.logical_h,
+                    },
+                };
+            }
+            const img = stitch.stitch(a, tiles, s.rect) catch |e| {
+                log.err("stitch failed: {s}", .{@errorName(e)});
+                return 5;
+            };
+            out_w = img.width;
+            out_h = img.height;
+            // Spans can contain transparent pockets (dead space between
+            // outputs), hence RGBA rather than the opaque RGB path.
+            break :blk png.encodeBgraRegionRgba(
+                a,
+                img.pixels,
+                @as(usize, img.width) * 4,
+                0,
+                0,
+                img.width,
+                img.height,
+            ) catch {
+                log.err("PNG encoding failed", .{});
+                return 5;
+            };
+        },
     };
     const encode_ms = csys.nowMs() - t0;
 
-    const action = config.resolveAction(cfg.default_action, cli.action, result.mods);
+    const action = config.resolveAction(cfg.default_action, cli.action, result_mods);
     const want_copy = action == .copy or action == .both;
     const want_save = action == .save or action == .both;
 
@@ -637,7 +694,7 @@ fn runOverlay(a: std.mem.Allocator, cli: Cli) u8 {
     var clip_state: ?*clipboard.State = null;
     var copy_failed = false;
     if (want_copy) {
-        clip_state = clipboard.setup(a, client, result.serial, png_bytes) catch |e| blk: {
+        clip_state = clipboard.setup(a, client, result_serial, png_bytes) catch |e| blk: {
             log.err("clipboard setup failed: {s}", .{@errorName(e)});
             copy_failed = true;
             break :blk null;
@@ -659,7 +716,7 @@ fn runOverlay(a: std.mem.Allocator, cli: Cli) u8 {
     if (clip_state) |st| {
         if (cfg.notify == .always) {
             var buf: [256]u8 = undefined;
-            const body = std.fmt.bufPrint(&buf, "Copied {d}x{d} screenshot", .{ pr.w, pr.h }) catch "Copied screenshot";
+            const body = std.fmt.bufPrint(&buf, "Copied {d}x{d} screenshot", .{ out_w, out_h }) catch "Copied screenshot";
             actions.notify("zshot", body);
         }
         const pid = csys.forkProcess() catch {
@@ -676,7 +733,7 @@ fn runOverlay(a: std.mem.Allocator, cli: Cli) u8 {
     }
 
     if (saved_path) |p| {
-        log.info("saved {s} ({d}x{d} pixels, encode {d} ms)", .{ p, pr.w, pr.h, encode_ms });
+        log.info("saved {s} ({d}x{d} pixels, encode {d} ms)", .{ p, out_w, out_h, encode_ms });
     }
     if (copy_failed) return 5;
     return 0;
