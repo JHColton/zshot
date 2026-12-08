@@ -15,12 +15,13 @@ hotkey
   │        transparent hole inside the selection (reveals the parent)
   │        border + crosshair drawn in the same surface
   │     badge subsurface (8×8 bitmap font, ARGB)
-  ├─ pointer drag → logical rect, clamped to the output
-  │     update only the changed selection/chrome bands
-  ├─ release → crop (device pixels) → PNG, or stitch (spanning outputs)
-  ├─ clipboard: wl_data_source (image/png) + fork; child serves after parent exit
-  └─ save: atomic rename to <Pictures>/Screenshots
-        └─ unmap overlay → destroy → wl_display roundtrip → notify
+  ├─ pointer drag → global logical rect, clamped to the union of outputs
+  │     update only the changed selection/chrome bands (per-output intersection)
+  ├─ release → clipboard selection taken (while focused)
+  ├─ unmap overlay → destroy → wl_display roundtrip (desktop goes live again)
+  ├─ crop (device pixels) → PNG, or stitch (spanning outputs) → RGBA PNG
+  ├─ save: atomic rename to <Pictures>/Screenshots; notify
+  └─ fork clipboard owner; child serves image/png after parent exits
 ```
 
 ## Overlay composition and damage
@@ -45,20 +46,23 @@ repainted when its text/scale changes.
 
 ### Frame pacing
 
-Each output has its own `wl_surface.frame` callback. Motion events set a dirty
-flag and keep only the latest pointer position; the next callback performs at
-most one refresh. A 60 Hz and a 75 Hz output therefore each update at their own
-refresh rate instead of fighting a shared timer. The parent gets a 1×1 damage
-anchor so its commit is presented and the callback fires; all meaningful damage
-comes from the canvas/badge children.
+The drag-start output's `wl_surface.frame` callback paces refreshes. Motion
+events set a dirty flag and keep only the latest pointer position; the next
+callback performs at most one refresh, so a 60 Hz and a 75 Hz output do not
+fight over one timer. The parent gets a 1×1 damage anchor so its commit is
+presented and the callback fires; all meaningful damage comes from the
+canvas/badge children. Other affected outputs (spanning drags) are committed
+with their damage on each refresh.
 
 ### Teardown
 
-After saving/clipboard setup, the parent buffer is detached and committed to
-unmap the overlay first (so the frozen frame/dim never flashes while children
-disappear), then child subsurfaces and `wl_buffer`s are destroyed, the
-connection is flushed and roundtripped, and only then are pools freed or the
-process exits. Notifications are sent only after the overlay is gone.
+On release the clipboard selection is taken while the overlay still has focus,
+then the parent buffer is detached and committed to unmap the overlay first
+(so the frozen frame/dim never flashes while children disappear), child
+subsurfaces and `wl_buffer`s are destroyed, and the connection is flushed and
+roundtripped. Encoding/stitching, saving, and notifications all happen after
+the desktop is live again; pools are freed after encoding and before the
+clipboard fork.
 
 ## Modules
 
@@ -116,18 +120,27 @@ selection visual identical while making drag updates proportional to movement,
 not area. This was the difference between a janky and a smooth 4K/60 Hz
 selection.
 
-**Clipboard ownership.** Wayland selections die with their client, so after
-`set_selection` zshot forks. The parent exits immediately (it never writes to
-the shared socket again); the child pumps the Wayland fd and answers `send`
-requests until the selection is replaced or a timeout fires.
+**Clipboard ownership.** Wayland selections die with their client, so zshot
+takes the selection (`set_selection`) while the overlay is still focused,
+unmaps, encodes, assigns the payload to the clipboard state, drops the pools,
+then forks. The parent exits without touching the Wayland connection again;
+the child pumps the fd and answers `send` requests (any requests that arrived
+during encoding were queued in the socket buffer) until the selection is
+replaced or a timeout fires.
 
 ## Coordinate spaces
 
 - Pointer events are surface-local logical coordinates (the parent viewport
-  makes the surface logical size).
-- Selections are logical `Rect`s clamped to the output.
+  makes the surface logical size); enter/motion are translated through the
+  output's logical origin into global logical coordinates for drags.
+- Selections are logical `Rect`s in global coordinates, clamped to the union
+  of all outputs. Each overlay displays its intersection with the rect,
+  shifted into surface-local coordinates.
 - `mapToPixels` scales by `frame.width / logical_width` (and Y) and clamps to
-  the frame, so saved images are always native device pixels.
+  the frame: single-output saves are native device pixels. Spanning saves
+  stitch per-output segments resampled to the highest scale present
+  (uniform magnification, edge-based rounding so tiles share edges), with
+  transparent pockets where no output covers the rect.
 - The canvas and badge are logical-sized surfaces, 1:1 with surface
   coordinates; the parent viewport maps the captured buffer to the logical
   surface size.
@@ -135,9 +148,9 @@ requests until the selection is replaced or a timeout fires.
 ## Testing strategy
 
 macOS: wire-format golden tests (including spec-encoded message bytes), protocol
-metadata checks, selection/crop math, RGBX64/RGBX8888 conversion, PNG encode +
-in-process decode, config/filename parsing, capture pipeline with a mock
-ScreenShot2 backend.
+metadata checks, selection/crop math, multi-output stitching and resampling,
+RGBX64/RGBX8888 conversion, PNG encode + in-process decode/unfilter,
+config/filename parsing, capture pipeline with a mock ScreenShot2 backend.
 
 Fedora: `--selftest` (environment, protocols, D-Bus, real capture), `--demo`
 (overlay without capture), `--capture-file` (raw capture), then interactive

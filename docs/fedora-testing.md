@@ -7,24 +7,20 @@ verified end-to-end on real hardware, including a 4K/60 Hz 10-bit output at
 
 ## 0. Get the binary
 
-From the Mac workspace, either copy the cross-compiled binary:
+Build on Fedora with Zig 0.16.0 or 0.17.1 (both tested):
 
 ```sh
-scp zig-out/bin/zshot fedora:~/zshot
-```
-
-or build on Fedora with Zig 0.16.0 or 0.17.1:
-
-```sh
+git clone <this repo> zshot && cd zshot
 zig build -Doptimize=ReleaseSafe
 ```
 
-Then, in a **Konsole window inside the Plasma session** (not a plain SSH shell
-without the Wayland environment):
+(Or copy a release binary to the machine.) Then, in a **Konsole window
+inside the Plasma session** (not a plain SSH shell without the Wayland
+environment):
 
 ```sh
 chmod +x ~/zshot
-./zshot --version
+./zshot --version   # expect: zshot 1.0.0 ...
 ```
 
 ## 1. Environment + protocol self-test
@@ -102,6 +98,8 @@ ls -l ~/Pictures/Screenshots/
 - Edit `~/.config/zshot/config` (see README) and verify `./zshot --print-config`.
 
 Verify the saved PNG opens and has the exact dimensions shown in the badge.
+The overlay should disappear almost immediately on mouse release (encoding
+continues after unmapping; `./zshot --verbose` logs `unmap in X ms`).
 
 ## 7. Bind a global shortcut
 
@@ -118,6 +116,15 @@ Press it. The overlay should appear without a permission dialog.
 - `zshot` with two monitors: all should freeze; select on each.
 - Fractional or 2× scaling: the saved PNG must be device-pixel sized (badge
   shows pixels), not logical pixels.
+- Spanning selection: start on one monitor, drag across the bezel into the
+  other (save with Shift). The saved image should contain both segments at
+  uniform magnification (highest scale factor present); real output offsets
+  are preserved, so starting on the shorter monitor truncates the taller
+  one to the dragged band, and dead space between outputs (where no monitor
+  covers the rect) is transparent. Check with `file <saved.png>` (dimensions
+  should be logical span × max scale) and an image viewer.
+- The size badge during a span (on the drag-start monitor) shows the
+  stitched pixel dimensions.
 
 ## 9. Report back
 

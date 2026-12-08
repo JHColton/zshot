@@ -38,9 +38,14 @@ declares the restricted interface. On KWin 6.7.x the check is:
 [Desktop Entry]
 Type=Application
 Name=zshot
+GenericName=Screenshot Tool
+Comment=Fast Wayland region screenshot for KDE Plasma
 Exec=/home/you/.local/bin/zshot
+Icon=accessories-screenshot
 Categories=Graphics;
+Terminal=false
 NoDisplay=false
+StartupNotify=false
 X-KDE-Shortcuts=Print
 X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2;
 ```

@@ -9,10 +9,11 @@ region, release — the crop lands on your clipboard (or is saved, or both).
 hotkey → freeze all outputs → drag → release → copy / save / both
 ```
 
-Status: fully working on Fedora 45 KDE Plasma 6 (Wayland), verified end-to-end
-on a mixed-HiDPI setup (4K 10-bit at 1.75× plus 1080p at 1×) with KWin 6.7.x.
-Capture, frozen overlay, selection, copy, save and notifications are verified on
-real hardware. Logic and wire protocol are unit-tested on macOS and Linux.
+Status: v1.0.0 — fully working on Fedora 45 KDE Plasma 6 (Wayland), verified
+end-to-end on a mixed-HiDPI setup (4K 10-bit at 1.75× plus 1080p at 1×) with
+KWin 6.7.x. Capture, frozen overlay, single- and multi-monitor spanning
+selection, copy, save and notifications are verified on real hardware. Logic
+and wire protocol are unit-tested on macOS and Linux.
 
 ## Why KDE needs its own path
 
@@ -35,7 +36,9 @@ over one timer).
 
 - Fedora 45 KDE Plasma 6 on Wayland (KWin 6.7.x expected; the API is stable
   since Plasma 6.0).
-- At runtime: glibc and `libsystemd.so.0` (both always present on Fedora KDE).
+- At runtime: glibc and `libsystemd.so.0` (always present on Fedora KDE).
+  PNG compression uses the system `libz.so.1` when available (the usual case)
+  and falls back to a built-in encoder otherwise.
 - To build: Zig **0.16.0** or **0.17.1** (both tested). Older versions are not supported.
 
 ## Build
@@ -51,7 +54,7 @@ zig build -Dtarget=x86_64-linux-gnu.2.39 -Doptimize=ReleaseSafe
 zig build -Dtarget=aarch64-linux-gnu.2.39 -Doptimize=ReleaseSafe
 ```
 
-The binary is a single dynamically linked executable (~0.5 MB stripped). It
+The binary is a single dynamically linked executable (~0.55 MB stripped). It
 needs no libwayland, GTK, Qt, or PipeWire.
 
 ## Memory
@@ -65,7 +68,7 @@ for the tested two-monitor setup (4K/10-bit at 1.75× + 1080p):
 | 4K only, overlay up | ~48–55 MiB RSS |
 | Both monitors, overlay up | ~62 MiB RSS measured (frames live only in the ~58 MiB of shm buffers) |
 | Peak while freezing/copying frames | ≈ overlay steady state (capture drains straight into the shm pool — no transient second frame copy) |
-| Full-screen 4K PNG encode (brief) | +10–30 MiB |
+| Full-screen 4K PNG encode (brief) | +20–40 MiB (filtered-scanline + compressed buffers, freed right after encoding) |
 | Clipboard owner after release | ~10–20 MiB (overlay pools are released before fork) |
 
 The 4K frame is ~32 MiB at 4 B/px (`RGBX8888`); its logical-size canvas is
@@ -84,8 +87,11 @@ zshot --setup        # writes ~/.local/share/applications/zshot.desktop
 zshot --selftest     # should report: selftest: OK
 ```
 
-`--setup` writes the caller's canonical executable path as `Exec=` and adds
-`X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2`. Re-run it after
+`--setup` writes the caller's canonical executable path as `Exec=`, adds
+`X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2`, and installs a
+visible entry advertising `X-KDE-Shortcuts=Print` (both required for KDE to
+register the application shortcut — see [docs/kde-setup.md](docs/kde-setup.md)).
+It then refreshes KDE's service cache on a best-effort basis. Re-run it after
 moving or rebuilding the binary to a different path. If KWin still refuses,
 run `kbuildsycoca6` or log out and back in.
 
@@ -99,9 +105,17 @@ the `.desktop` Exec path, not the process name.
 ## Usage
 
 ```sh
-zshot                      # freeze + drag-to-capture overlay
+zshot                      # freeze + drag-to-capture overlay (can span outputs)
+zshot --copy               # this invocation copies instead of the default action
 zshot --save               # this invocation saves instead of copying
 zshot --both               # copy and save
+zshot --dir PATH           # save directory (default: <Pictures>/Screenshots)
+zshot --filename TEMPLATE  # save filename template (%Y %m %d %H %M %S %s)
+zshot --no-dim             # do not dim outside the selection
+zshot --dim-opacity N      # dim opacity, 0.0–1.0
+zshot --no-crosshair       # hide the crosshair guides
+zshot --no-size            # hide the selection size badge
+zshot --include-cursor     # capture the pointer in stills too
 zshot --full               # capture the active screen immediately (saves)
 zshot --output DP-2        # capture a named monitor (with --full/--capture-file)
 zshot --demo               # overlay + selection with synthetic frames (no capture)
@@ -183,7 +197,6 @@ Shift/Ctrl modifiers.
 | Overlay appears but keys don't work | the window needs focus; click the overlay once. Dragging still works |
 | Capture is black / stale | run `zshot --selftest` and report the output |
 | `no field named 'debug' in enum 'builtin.optimizemode'` | old checkout/Zig ≥0.16 required; `git pull` and use Zig 0.16+ |
-| Save notification tears/flickers | fixed in 0.1.19: notifications are sent only after the overlay unmaps; update, or use `--no-notify` |
 | Everything else | `zshot --verbose --selftest`, `zshot --demo` to isolate overlay vs capture |
 
 ## Development
@@ -195,7 +208,7 @@ zig build -Doptimize=ReleaseSafe
 ```
 
 Layout: `src/wl` (Wayland wire protocol + client), `src/ui` (overlay, selection,
-badge), `src/kwin` (sd-bus + ScreenShot2), `src/img` (PNG), `tools/protogen`
+badge), `src/kwin` (sd-bus + ScreenShot2), `src/img` (PNG, stitch, resample), `tools/protogen`
 (protocol XML → Zig metadata). See [docs/architecture.md](docs/architecture.md).
 
 License: MIT. Vendored protocol XML is MIT (wayland/wayland-protocols); bitmap

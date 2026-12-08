@@ -1,6 +1,6 @@
 .{
     .name = .zshot,
-    .version = "0.1.21",
+    .version = "1.0.0",
     .fingerprint = 0xff0358d4f0b94828,
     .minimum_zig_version = "0.16.0",
     .dependencies = .{},

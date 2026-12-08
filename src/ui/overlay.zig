@@ -5,6 +5,12 @@
 //! selection and leaves a transparent hole inside it, and draws the border and
 //! crosshair. A badge subsurface shows the pixel size.
 //!
+//! Drags are tracked in global logical coordinates (real output offsets
+//! preserved), so a selection can span outputs; each overlay displays its
+//! intersection with the global rect. Selections fully inside one output
+//! keep the single-frame crop path; spanning selections are stitched by
+//! the caller (see img/stitch.zig).
+//!
 //! Updates repaint only the symmetric difference between the old and new
 //! selection plus the old/new chrome bands, so cost follows pointer movement
 //! rather than selection area.

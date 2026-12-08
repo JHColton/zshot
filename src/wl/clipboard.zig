@@ -1,5 +1,6 @@
-//! Clipboard ownership: offer image/png via wl_data_source, then fork a child
-//! that serves the data after the parent exits (wl-copy style).
+//! Clipboard ownership: offer image/png via wl_data_source; a forked child
+//! then serves the payload while the parent exits (wl-copy style). The
+//! caller assigns the encoded payload to the state before forking.
 
 const std = @import("std");
 const csys = @import("../csys.zig");
