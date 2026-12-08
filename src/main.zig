@@ -599,6 +599,30 @@ fn runOverlay(a: std.mem.Allocator, cli: Cli) u8 {
         .span => |s| s.serial,
     };
 
+    const action = config.resolveAction(cfg.default_action, cli.action, result_mods);
+    const want_copy = action == .copy or action == .both;
+    const want_save = action == .save or action == .both;
+
+    // Take the clipboard selection while the overlay still has focus: the
+    // serial goes stale once focus moves (unmap generates leave events).
+    // The payload is assigned after encoding, before forking the server.
+    var clip_state: ?*clipboard.State = null;
+    var copy_failed = false;
+    if (want_copy) {
+        clip_state = clipboard.setup(a, client, result_serial) catch |e| blk: {
+            log.err("clipboard setup failed: {s}", .{@errorName(e)});
+            copy_failed = true;
+            break :blk null;
+        };
+    }
+
+    // Unmap before encoding: release-to-live-desktop latency becomes just
+    // unmap+roundtrip instead of encode time. The shm pools stay mapped
+    // (frame pixels live there) and are dropped after encoding.
+    const t_unmap = csys.nowMs();
+    overlay_mod.unmap(app);
+    if (log.verbose) log.debug("unmap in {d} ms", .{csys.nowMs() - t_unmap});
+
     const t0 = csys.nowMs();
     var out_w: u32 = 0;
     var out_h: u32 = 0;
@@ -672,11 +696,8 @@ fn runOverlay(a: std.mem.Allocator, cli: Cli) u8 {
     };
     const encode_ms = csys.nowMs() - t0;
 
-    const action = config.resolveAction(cfg.default_action, cli.action, result_mods);
-    const want_copy = action == .copy or action == .both;
-    const want_save = action == .save or action == .both;
+    if (clip_state) |st| st.png = png_bytes;
 
-    // Save first, while the overlay is still up (no focus requirements).
     var saved_path: ?[]const u8 = null;
     if (want_save) {
         const dir = actions.resolveSaveDir(a, cfg.save_dir);
@@ -690,18 +711,7 @@ fn runOverlay(a: std.mem.Allocator, cli: Cli) u8 {
         };
     }
 
-    // Take the clipboard selection while the overlay still has focus.
-    var clip_state: ?*clipboard.State = null;
-    var copy_failed = false;
-    if (want_copy) {
-        clip_state = clipboard.setup(a, client, result_serial, png_bytes) catch |e| blk: {
-            log.err("clipboard setup failed: {s}", .{@errorName(e)});
-            copy_failed = true;
-            break :blk null;
-        };
-    }
-
-    overlay_mod.teardown(app);
+    overlay_mod.dropPools(app);
 
     // Notify only after the fullscreen overlay is unmapped; a popup appearing
     // over the frozen session tears/fades against it and leaves artifacts.

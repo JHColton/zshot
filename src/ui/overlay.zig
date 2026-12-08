@@ -957,14 +957,20 @@ pub fn run(app: *App) !void {
     if (app.fatal) |e| return e;
 }
 
-pub fn teardown(app: *App) void {
+/// Unmap and destroy all overlay windows (screen goes live again), but
+/// keep the shm pools mapped: callers still need frame pixels for
+/// encoding. Pair with `dropPools` once encoding is done.
+pub fn unmap(app: *App) void {
     for (app.overlays.items) |ov| teardownOverlay(app, ov);
     app.flush();
     // Let the compositor process the unmaps/destroys before the caller frees
     // the shm pools or exits; otherwise a stale frame can linger briefly.
     app.client.roundtrip() catch {};
-    // Drop the pixel mappings before the caller saves/fork/exit. The clipboard
-    // owner otherwise inherits every overlay pool across fork.
+}
+
+/// Munmap all pool mappings. Must be called before forking the clipboard
+/// owner, which would otherwise inherit every overlay pool.
+pub fn dropPools(app: *App) void {
     for (app.overlays.items) |ov| {
         if (ov.pools_live) {
             ov.badge_obj.deinit();
@@ -973,6 +979,11 @@ pub fn teardown(app: *App) void {
             ov.pools_live = false;
         }
     }
+}
+
+pub fn teardown(app: *App) void {
+    unmap(app);
+    dropPools(app);
 }
 
 fn teardownOverlay(app: *App, ov: *Overlay) void {

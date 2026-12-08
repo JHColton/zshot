@@ -14,15 +14,21 @@ pub const State = struct {
     client: *client.Client,
     device: u32 = 0,
     source: u32 = 0,
-    png: []const u8,
+    /// Payload to serve. Assigned by the caller after encoding, before
+    /// forking the serving child; empty until then.
+    png: []const u8 = &.{},
     done: bool = false,
     sends: usize = 0,
     deadline_ms: i64 = 0,
 };
 
 /// Create a data source and take the selection. Must be called while the
-/// overlay still has input focus/serial.
-pub fn setup(a: std.mem.Allocator, c: *client.Client, serial: u32, png: []const u8) !*State {
+/// overlay still has input focus/serial (the serial goes stale once focus
+/// moves, e.g. when the overlay unmaps). The caller assigns `st.png`
+/// after encoding and before forking the serving child; any transfer
+/// requests arriving in between simply stay queued in the socket buffer
+/// until the child starts serving.
+pub fn setup(a: std.mem.Allocator, c: *client.Client, serial: u32) !*State {
     if (c.seat_id == 0 or c.data_device_manager_id == 0) return error.NoSeat;
     if (serial == 0) return error.NoSerial;
 
@@ -30,7 +36,6 @@ pub fn setup(a: std.mem.Allocator, c: *client.Client, serial: u32, png: []const 
     st.* = .{
         .a = a,
         .client = c,
-        .png = png,
         .deadline_ms = csys.nowMs() + TIMEOUT_MS,
     };
 

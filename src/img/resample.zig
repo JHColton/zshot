@@ -112,38 +112,47 @@ fn bilinear(
     dw: u32,
     dh: u32,
 ) Error!void {
-    const swf: f64 = @floatFromInt(sw);
-    const shf: f64 = @floatFromInt(sh);
-    const dwf: f64 = @floatFromInt(dw);
-    const dhf: f64 = @floatFromInt(dh);
-    for (0..dh) |dy| {
-        const cy = std.math.clamp((@as(f64, @floatFromInt(dy)) + 0.5) * shf / dhf - 0.5, 0, shf - 1);
-        const iy0: u32 = @intFromFloat(@floor(cy));
-        const iy1: u32 = @min(sh - 1, iy0 + 1);
-        const ty = cy - @as(f64, @floatFromInt(iy0));
-        for (0..dw) |dx| {
-            const cx = std.math.clamp((@as(f64, @floatFromInt(dx)) + 0.5) * swf / dwf - 0.5, 0, swf - 1);
-            const ix0: u32 = @intFromFloat(@floor(cx));
-            const ix1: u32 = @min(sw - 1, ix0 + 1);
-            const tx = cx - @as(f64, @floatFromInt(ix0));
+    // 16.16 fixed-point coordinates/weights: integer-only inner loop
+    // (per-pixel f64 cost ~130 ms on a 1080p->3360x1890 upscale; this is
+    // several times faster and bit-exact for power-of-two fractions).
+    const FRAC: i64 = 65536;
+    const step_x: i64 = @intCast((@as(u128, sw) << 16) / dw);
+    const step_y: i64 = @intCast((@as(u128, sh) << 16) / dh);
 
-            var acc: [4]f64 = .{ 0, 0, 0, 0 };
-            const corners = [_]struct { x: u32, y: u32, w: f64 }{
-                .{ .x = ix0, .y = iy0, .w = (1 - tx) * (1 - ty) },
-                .{ .x = ix1, .y = iy0, .w = tx * (1 - ty) },
-                .{ .x = ix0, .y = iy1, .w = (1 - tx) * ty },
+    var cy: i64 = @divTrunc(step_y, 2) - @divTrunc(FRAC, 2);
+    for (0..dh) |dy| {
+        defer cy += step_y;
+        const cy_c = std.math.clamp(cy, 0, (@as(i64, @intCast(sh - 1))) * FRAC);
+        const iy0: u32 = @intCast(@as(u64, @intCast(cy_c >> 16)));
+        const iy1: u32 = @min(sh - 1, iy0 + 1);
+        const ty: u64 = @intCast(cy_c & 0xffff);
+
+        var cx: i64 = @divTrunc(step_x, 2) - @divTrunc(FRAC, 2);
+        for (0..dw) |dx| {
+            defer cx += step_x;
+            const cx_c = std.math.clamp(cx, 0, (@as(i64, @intCast(sw - 1))) * FRAC);
+            const ix0: u32 = @intCast(@as(u64, @intCast(cx_c >> 16)));
+            const ix1: u32 = @min(sw - 1, ix0 + 1);
+            const tx: u64 = @intCast(cx_c & 0xffff);
+
+            const FRACU: u64 = 65536;
+            const corners = [_]struct { x: u32, y: u32, w: u64 }{
+                .{ .x = ix0, .y = iy0, .w = (FRACU - tx) * (FRACU - ty) },
+                .{ .x = ix1, .y = iy0, .w = tx * (FRACU - ty) },
+                .{ .x = ix0, .y = iy1, .w = (FRACU - tx) * ty },
                 .{ .x = ix1, .y = iy1, .w = tx * ty },
             };
+            var acc: [4]u64 = .{ 0, 0, 0, 0 };
             for (corners) |cn| {
                 if (cn.w == 0) continue;
                 const off = @as(usize, sy + cn.y) * src_stride + @as(usize, sx + cn.x) * 4;
                 for (0..4) |c| {
-                    acc[c] += @as(f64, @floatFromInt(src[off + c])) * cn.w;
+                    acc[c] += @as(u64, src[off + c]) * cn.w;
                 }
             }
             const doff = @as(usize, dst_y + @as(u32, @intCast(dy))) * dst_stride + @as(usize, dst_x + @as(u32, @intCast(dx))) * 4;
             for (0..4) |c| {
-                dst[doff + c] = @intFromFloat(@round(std.math.clamp(acc[c], 0, 255)));
+                dst[doff + c] = @intCast(@min(@as(u64, 255), (acc[c] + (1 << 31)) >> 32));
             }
         }
     }
