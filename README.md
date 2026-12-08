@@ -13,7 +13,7 @@ Status: v1.0.0 — fully working on Fedora 45 KDE Plasma 6 (Wayland), verified
 end-to-end on a mixed-HiDPI setup (4K 10-bit at 1.75× plus 1080p at 1×) with
 KWin 6.7.x. Capture, frozen overlay, single- and multi-monitor spanning
 selection, copy, save and notifications are verified on real hardware. Logic
-and wire protocol are unit-tested on macOS and Linux.
+and wire protocol are unit-tested on Linux.
 
 ## Why KDE needs its own path
 
