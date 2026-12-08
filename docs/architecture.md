@@ -54,6 +54,26 @@ presented and the callback fires; all meaningful damage comes from the
 canvas/badge children. Other affected outputs (spanning drags) are committed
 with their damage on each refresh.
 
+### Memory
+
+Dominated by frozen-frame copies, not by the selection. Rough numbers for
+the tested two-monitor setup (4K/10-bit at 1.75× + 1080p):
+
+| Phase | Approx. memory |
+| --- | --- |
+| 1080p only, overlay up | ~20–25 MiB RSS |
+| 4K only, overlay up | ~48–55 MiB RSS |
+| Both monitors, overlay up | ~62 MiB RSS measured (frames live only in the ~58 MiB of shm buffers) |
+| Peak while freezing/copying frames | ≈ overlay steady state (capture drains straight into the shm pool — no transient second frame copy) |
+| Full-screen 4K PNG encode (brief) | +20–40 MiB (filtered-scanline + compressed buffers, freed right after encoding) |
+| Clipboard owner after release | ~10–20 MiB (overlay pools are released before fork) |
+
+The 4K frame is ~32 MiB at 4 B/px (`RGBX8888`); its logical-size canvas is
+~10 MiB. A 1080p frame and canvas are ~8 MiB each; the badge pool is 128 KiB.
+Selection size does not change overlay memory — only the final PNG size does.
+If KWin reports a 64-bit format (`RGBX64`, 8 B/px), the frame buffer doubles;
+zshot converts it to 8-bit BGRA once before creating the overlay.
+
 ### Teardown
 
 On release the clipboard selection is taken while the overlay still has focus,
@@ -147,7 +167,7 @@ replaced or a timeout fires.
 
 ## Testing strategy
 
-macOS: wire-format golden tests (including spec-encoded message bytes), protocol
+Unit tests: wire-format golden tests (including spec-encoded message bytes), protocol
 metadata checks, selection/crop math, multi-output stitching and resampling,
 RGBX64/RGBX8888 conversion, PNG encode + in-process decode/unfilter,
 config/filename parsing, capture pipeline with a mock ScreenShot2 backend.
