@@ -1066,6 +1066,9 @@ fn onPointer(app: *App, opcode: u16, args: []const wire.Value) void {
                         .x = ov.output.logical_x + app.pointer.x,
                         .y = ov.output.logical_y + app.pointer.y,
                     };
+                    if (log.verbose) log.debug("pointer enter surface={d} local={d},{d} virtual={d},{d} cursor_device={any}", .{ surf, app.pointer.x, app.pointer.y, app.virtual_pointer.x, app.virtual_pointer.y, app.cursor_device != null });
+                } else if (log.verbose) {
+                    log.debug("pointer enter surface={d} local={d},{d} (no overlay)", .{ surf, app.pointer.x, app.pointer.y });
                 }
             }
             setCursor(app);
@@ -1085,6 +1088,7 @@ fn onPointer(app: *App, opcode: u16, args: []const wire.Value) void {
                 }
             }
             const drag_ov = app.drag orelse return;
+            if (log.verbose) log.debug("pointer motion local={d},{d} virtual={d},{d}", .{ nx, ny, app.virtual_pointer.x, app.virtual_pointer.y });
             markDirty(app, drag_ov);
         }
     } else if (opcode == protocol.wl_pointer.Event.button) {
@@ -1104,6 +1108,7 @@ fn onPointer(app: *App, opcode: u16, args: []const wire.Value) void {
                     .y = ov.output.logical_y + p.y,
                 };
                 app.virtual_pointer = app.drag_start_virtual;
+                if (log.verbose) log.debug("drag start on {s} virtual={d},{d}", .{ ov.output.name(), app.drag_start_virtual.x, app.drag_start_virtual.y });
                 for (app.overlays.items) |o| o.sel_rect = .{};
                 app.pointer.down = true;
                 setCursor(app);
@@ -1131,6 +1136,7 @@ fn finishDrag(app: *App) void {
         app.cancelled = true;
         return;
     }
+    if (log.verbose) log.debug("drag finish rect={d},{d} {d}x{d} contained={any}", .{ rect.x, rect.y, rect.w, rect.h, selection.containsRect(logicalRect(ov), rect) });
     if (selection.containsRect(logicalRect(ov), rect)) {
         app.result = .{ .single = .{
             .output = ov.output,
