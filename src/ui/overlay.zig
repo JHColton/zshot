@@ -644,6 +644,7 @@ fn refresh(app: *App) void {
     if (start_ov.frame_cb == null) requestFrame(app, start_ov);
     const grect = currentRect(app);
     const span = !selection.containsRect(logicalRect(start_ov), grect);
+    var start_committed = false;
 
     for (app.overlays.items) |ov| {
         const local = localRect(ov, grect);
@@ -669,6 +670,16 @@ fn refresh(app: *App) void {
         // needs a tiny damage to be presented and fire the frame callback.
         damageRect(app, ov, .{ .x = 0, .y = 0, .w = 1, .h = 1 });
         app.req(ov.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.commit, &.{});
+        if (ov == start_ov) start_committed = true;
+    }
+    if (!start_committed) {
+        // Invariant the pacing depends on: every refresh must commit the
+        // drag-start surface at least once, or the frame callback requested
+        // above never fires, pending_refresh is never serviced, and the
+        // selection freezes (this bites at drag start, where the rect is
+        // still empty and the loop above commits nothing).
+        damageRect(app, start_ov, .{ .x = 0, .y = 0, .w = 1, .h = 1 });
+        app.req(start_ov.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.commit, &.{});
     }
     app.flush();
 }
