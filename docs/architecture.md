@@ -76,7 +76,7 @@ process exits. Notifications are sent only after the overlay is gone.
 | `src/ui/overlay.zig` | overlay windows, dim/hole canvas, chrome, selection state machine |
 | `src/ui/selection.zig` | drag normalization, clamping, logical→pixel mapping |
 | `src/ui/badge.zig`, `font.zig` | size readout with the public-domain 8×8 font |
-| `src/img/png.zig` | PNG encoder (std.compress.flate zlib, adaptive Sub/Up/None row filters; RGB or RGBA) |
+| `src/img/png.zig` | PNG encoder (adaptive Sub/Up/None row filters; system zlib via dlopen with std-flate fallback, level 4; RGB or RGBA) |
 | `src/img/stitch.zig` | Combine a cross-output selection into one BGRA canvas at the highest scale (Spectacle-style combined image; transparent pockets) |
 | `src/img/resample.zig` | BGRA region resampling (area-average down, bilinear up) for stitch segments |
 | `src/actions.zig` | save directory/filename/collision/atomic write, notify-send |

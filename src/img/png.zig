@@ -1,4 +1,6 @@
-//! Minimal PNG encoder (8-bit RGB/RGBA) built on std.compress.flate.
+//! Minimal PNG encoder (8-bit RGB/RGBA). Compression uses the system zlib
+//! when available (runtime-loaded, like libsystemd for sd-bus) and falls
+//! back to std.compress.flate otherwise; both run at level 4.
 //!
 //! Screenshots are opaque, so the default is color type 2 (truecolor, no
 //! alpha) which is smaller than RGBA and accepted by every clipboard
@@ -13,9 +15,10 @@
 //! Sub/Up are single subtracts. Filtering is the main size lever for
 //! DEFLATE on screen content — flat areas and repeated rows collapse to
 //! near-zero runs (measured: ~90% smaller on text-heavy 4K frames, ~35%
-//! on photo content, at ~2x encode time on full-frame captures) — while
-//! DEFLATE stays at level 4; the size win is worth far more to users than
-//! the added tens of ms on typical region sizes.
+//! on photo content) — while DEFLATE stays at level 4. With std-flate
+//! that filtering cost ~2x encode time on full frames; the system zlib
+//! path compresses filtered data ~2x faster than std-flate at similar
+//! sizes, more than recovering it.
 
 const std = @import("std");
 
@@ -69,22 +72,6 @@ fn encodeRegion(
     if (uy + uh > src.len / @max(src_stride, 1)) return Error.EncodeFailed;
     if (ux + uw > src_stride / bytes_per_px) return Error.EncodeFailed;
 
-    // Compress the filtered scanlines first.
-    var compressed = std.Io.Writer.Allocating.initCapacity(a, 64 * 1024) catch return Error.OutOfMemory;
-    var compressed_owned = false;
-    defer if (!compressed_owned) compressed.deinit();
-
-    const history = try a.alloc(u8, std.compress.flate.max_window_len);
-    defer a.free(history);
-    const flate = try a.create(std.compress.flate.Compress);
-    defer a.destroy(flate);
-    flate.* = try std.compress.flate.Compress.init(
-        &compressed.writer,
-        history,
-        .zlib,
-        .level_4,
-    );
-
     const channels: usize = if (include_alpha) 4 else 3;
     const row_bytes = uw * channels;
     const rgb = try a.alloc(u8, row_bytes);
@@ -96,6 +83,13 @@ fn encodeRegion(
     defer a.free(cand);
     const best = try a.alloc(u8, row_bytes);
     defer a.free(best);
+
+    // Filtered scanlines for the whole region, then one-shot compression.
+    // Page-allocated (not the caller's arena) so it is returned to the OS
+    // before returning — the clipboard fork child must not inherit it.
+    const page_a = std.heap.page_allocator;
+    const filtered = try page_a.alloc(u8, (row_bytes + 1) * uh);
+    defer page_a.free(filtered);
 
     var row: usize = 0;
     while (row < uh) : (row += 1) {
@@ -127,15 +121,15 @@ fn encodeRegion(
             @memcpy(best, rgb);
         }
 
-        try flate.writer.writeByte(@intFromEnum(best_kind));
-        try flate.writer.writeAll(best);
+        const frow = filtered[row * (row_bytes + 1) ..][0..(row_bytes + 1)];
+        frow[0] = @intFromEnum(best_kind);
+        @memcpy(frow[1..], best);
         @memcpy(prev, rgb);
     }
-    try flate.finish();
 
-    const idat = try compressed.toOwnedSlice();
-    compressed_owned = true;
-    defer a.free(idat);
+    const comp = try compressFiltered(filtered);
+    defer page_a.free(comp.storage);
+    const idat = comp.data;
 
     var png: std.ArrayList(u8) = .empty;
     errdefer png.deinit(a);
@@ -156,6 +150,63 @@ fn encodeRegion(
     try writeChunk(&png, a, "IEND", &.{});
 
     return png.toOwnedSlice(a);
+}
+
+const Compressed = struct {
+    data: []const u8,
+    /// Allocation to free via page_allocator (may be longer than `data`
+    /// for the zlib path, whose output buffer is compressBound-sized).
+    storage: []u8,
+};
+
+const FnCompressBound = *const fn (source_len: c_ulong) callconv(.c) c_ulong;
+const FnCompress2 = *const fn (
+    dest: [*]u8,
+    dest_len: *c_ulong,
+    source: [*]const u8,
+    source_len: c_ulong,
+    level: c_int,
+) callconv(.c) c_int;
+
+/// Compress filtered scanlines as a zlib stream. Preferred path is the
+/// system zlib (`libz.so.1`, loaded at runtime like libsystemd for sd-bus):
+/// its deflate is several times faster than std.compress.flate on filtered
+/// screenshot data at the same level. Falls back to std flate when libz or
+/// its symbols are unavailable, or if compress2 reports an error.
+fn compressFiltered(filtered: []const u8) !Compressed {
+    const page_a = std.heap.page_allocator;
+
+    var lib_opt: ?std.DynLib = std.DynLib.open("libz.so.1") catch null;
+    if (lib_opt) |*lib| {
+        defer lib.close();
+        if (lib.lookup(FnCompressBound, "compressBound")) |bound_fn| {
+            if (lib.lookup(FnCompress2, "compress2")) |comp_fn| {
+                const bound = bound_fn(@intCast(filtered.len));
+                if (bound > 0) {
+                    if (page_a.alloc(u8, bound)) |buf| {
+                        var blen: c_ulong = bound;
+                        const rc = comp_fn(buf.ptr, &blen, filtered.ptr, @intCast(filtered.len), 4);
+                        if (rc == 0) {
+                            return .{ .data = buf[0..@as(usize, @intCast(blen))], .storage = buf };
+                        }
+                        page_a.free(buf);
+                    } else |_| {}
+                }
+            }
+        }
+    }
+
+    var compressed = std.Io.Writer.Allocating.initCapacity(page_a, 64 * 1024) catch return Error.OutOfMemory;
+    errdefer compressed.deinit();
+    const history = try page_a.alloc(u8, std.compress.flate.max_window_len);
+    defer page_a.free(history);
+    const flate = try page_a.create(std.compress.flate.Compress);
+    defer page_a.destroy(flate);
+    flate.* = try std.compress.flate.Compress.init(&compressed.writer, history, .zlib, .level_4);
+    flate.writer.writeAll(filtered) catch return Error.OutOfMemory;
+    flate.finish() catch return Error.OutOfMemory;
+    const idat = try compressed.toOwnedSlice();
+    return .{ .data = idat, .storage = idat };
 }
 
 // PNG filter type numbers on the wire: 3 is Average and 4 is Paeth, which
