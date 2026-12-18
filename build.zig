@@ -7,6 +7,10 @@ const protocol_files = [_][]const u8{
     "viewporter.xml",
     "cursor-shape-v1.xml",
     "xdg-activation-v1.xml",
+    "ext-image-capture-source-v1.xml",
+    "ext-image-copy-capture-v1.xml",
+    "wlr-screencopy-unstable-v1.xml",
+    "wlr-layer-shell-unstable-v1.xml",
 };
 
 pub fn build(b: *std.Build) void {

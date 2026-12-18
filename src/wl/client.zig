@@ -69,6 +69,8 @@ pub const UserEventFn = *const fn (
     args: []const wire.Value,
 ) void;
 
+pub const Purpose = enum { registry, capture, overlay };
+
 pub const Client = struct {
     a: std.mem.Allocator,
     transport: *wire.UnixTransport,
@@ -97,8 +99,7 @@ pub const Client = struct {
         a: std.mem.Allocator,
         display: ?[]const u8,
         runtime_dir: ?[]const u8,
-        user_ctx: ?*anyopaque,
-        user_event: ?UserEventFn,
+        purpose: Purpose,
     ) !*Client {
         const transport = try a.create(wire.UnixTransport);
         transport.* = try wire.UnixTransport.init(display, runtime_dir);
@@ -108,12 +109,13 @@ pub const Client = struct {
             .a = a,
             .transport = transport,
             .conn = undefined,
-            .user_ctx = user_ctx,
-            .user_event = user_event,
+            .user_ctx = null,
+            .user_event = null,
         };
         self.conn = try wire.Connection.init(a, transport.transport(), self, eventHandler);
 
-        try self.discover();
+        errdefer self.deinit();
+        try self.discover(purpose);
         if (self.fatal) |e| return e;
         return self;
     }
@@ -135,20 +137,25 @@ pub const Client = struct {
         self.globals.deinit(self.a);
     }
 
-    fn discover(self: *Client) !void {
+    fn discover(self: *Client, purpose: Purpose) !void {
         self.registry_id = try self.conn.getRegistry();
         try self.conn.roundtrip();
         if (self.fatal) |e| return e;
 
-        self.compositor_id = try self.bindByName("wl_compositor", &protocol.wl_compositor.iface, 4);
+        if (purpose == .registry) return;
         self.shm_id = try self.bindByName("wl_shm", &protocol.wl_shm.iface, 1);
-        self.subcompositor_id = try self.bindByName("wl_subcompositor", &protocol.wl_subcompositor.iface, 1);
-        self.wm_base_id = try self.bindByName("xdg_wm_base", &protocol.xdg_wm_base.iface, 2);
-        self.output_manager_id = try self.bindByName("zxdg_output_manager_v1", &protocol.zxdg_output_manager_v1.iface, 3);
-        self.seat_id = try self.bindByName("wl_seat", &protocol.wl_seat.iface, 5);
-        self.viewporter_id = try self.bindByName("wp_viewporter", &protocol.wp_viewporter.iface, 1);
-        self.cursor_shape_manager_id = self.bindOptional("wp_cursor_shape_manager_v1", &protocol.wp_cursor_shape_manager_v1.iface, 1);
-        self.data_device_manager_id = try self.bindByName("wl_data_device_manager", &protocol.wl_data_device_manager.iface, 3);
+        if (purpose == .overlay) {
+            self.compositor_id = try self.bindByName("wl_compositor", &protocol.wl_compositor.iface, 4);
+            self.subcompositor_id = try self.bindByName("wl_subcompositor", &protocol.wl_subcompositor.iface, 1);
+            self.wm_base_id = try self.bindByName("xdg_wm_base", &protocol.xdg_wm_base.iface, 2);
+            self.output_manager_id = try self.bindByName("zxdg_output_manager_v1", &protocol.zxdg_output_manager_v1.iface, 3);
+            self.seat_id = try self.bindByName("wl_seat", &protocol.wl_seat.iface, 5);
+            self.viewporter_id = try self.bindByName("wp_viewporter", &protocol.wp_viewporter.iface, 1);
+            self.cursor_shape_manager_id = self.bindOptional("wp_cursor_shape_manager_v1", &protocol.wp_cursor_shape_manager_v1.iface, 1);
+            self.data_device_manager_id = try self.bindByName("wl_data_device_manager", &protocol.wl_data_device_manager.iface, 3);
+        } else {
+            self.output_manager_id = self.bindOptional("zxdg_output_manager_v1", &protocol.zxdg_output_manager_v1.iface, 3);
+        }
 
         // Create an xdg_output for every wl_output so we get stable connector
         // names (needed to address KWin's CaptureScreen) and logical geometry.
@@ -209,7 +216,7 @@ pub const Client = struct {
         return null;
     }
 
-    fn bindByName(self: *Client, comptime name: []const u8, iface: *const protocol.Interface, max_version: u32) !u32 {
+    pub fn bindByName(self: *Client, comptime name: []const u8, iface: *const protocol.Interface, max_version: u32) !u32 {
         const g = self.findGlobal(name) orelse {
             std.debug.print("zshot: compositor does not advertise {s}\n", .{name});
             return error.MissingGlobal;
@@ -217,7 +224,7 @@ pub const Client = struct {
         return self.conn.bind(self.registry_id, g.name, iface, @min(g.version, max_version));
     }
 
-    fn bindOptional(self: *Client, comptime name: []const u8, iface: *const protocol.Interface, max_version: u32) u32 {
+    pub fn bindOptional(self: *Client, comptime name: []const u8, iface: *const protocol.Interface, max_version: u32) u32 {
         const g = self.findGlobal(name) orelse return 0;
         return self.conn.bind(self.registry_id, g.name, iface, @min(g.version, max_version)) catch 0;
     }
@@ -246,6 +253,12 @@ pub const Client = struct {
     }
 
     fn handleEvent(self: *Client, proxy: wire.Proxy, opcode: u16, args: []const wire.Value) void {
+        // Used only for physical key codes. This fd can arrive while a native
+        // screenshot is in flight, before the overlay handler is installed.
+        if (proxy.iface == &protocol.wl_keyboard.iface and opcode == protocol.wl_keyboard.Event.keymap) {
+            if (args[1].asFd()) |fd| @import("../csys.zig").close(fd);
+            return;
+        }
         if (proxy.iface == &protocol.wl_registry.iface) {
             self.onRegistry(opcode, args) catch |e| {
                 self.fatal = e;

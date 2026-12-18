@@ -5,10 +5,9 @@ hotkey
   │
   ├─ config + CLI
   ├─ Wayland connect, registry, outputs (xdg-output names/logical sizes), seat
-  ├─ capture every output via KWin ScreenShot2 (org.kde.KWin.ScreenShot2)
-  │     D-Bus call returns { width, height, stride, format, scale, screen }
-  │     pixels are drained from a pipe into a memfd (wl_shm), no heap copy
-  ├─ one fullscreen xdg_toplevel per output (set_fullscreen(output))
+  ├─ select a capture backend from the registry or KWin D-Bus service
+  ├─ capture all outputs into upright BGRA8 frames backed by wl_shm
+  ├─ one overlay per output (layer-shell or fullscreen xdg_toplevel)
   │     parent surface = frozen frame (wp_viewport: full buffer → logical size)
   │     canvas subsurface (full logical ARGB):
   │        dim outside the selection
@@ -23,6 +22,39 @@ hotkey
   ├─ save: atomic rename to <Pictures>/Screenshots; notify
   └─ fork clipboard owner; child serves image/png after parent exits
 ```
+
+## Capture backend selection
+
+`--list-backends` inspects the registry and queries D-Bus name ownership
+without requesting pixels. Normal capture handles `--backend auto` as follows.
+
+1. Prefer `ext_image_copy_capture_manager_v1` together with
+   `ext_output_image_capture_source_manager_v1`. A toplevel source alone
+   cannot capture an output.
+2. Use `zwlr_screencopy_manager_v1` if ext is absent or offers no supported
+   shared-memory format. Explicit overrides disable this fallback. Failed
+   or stopped sessions never trigger a retry through another protocol.
+3. When neither native protocol is advertised, check the session bus for
+   `org.kde.KWin.ScreenShot2` or `org.kde.KWin`. The existing KWin transport
+   handles authorization, the pipe and Qt pixel formats. Forcing `kwin`
+   skips the name check and exposes the original D-Bus diagnostics.
+
+The ext backend waits for a complete batch of buffer constraints, attaches a
+fresh buffer, damages its entire extent and requests one frame. Screencopy
+uses the advertised stride and waits for `buffer_done` on v3. Versions 1
+and 2 proceed on the first shared-memory buffer event. Both paths wait
+for `ready` with a ten-second deadline per output. They accept ARGB, XRGB,
+ABGR and XBGR in 8888 and 2101010 layouts. The frame transform comes from
+ext's frame event or the wl_output transform for wlr. Rotated, padded or
+bottom-up buffers use a second pool while normalizing. Tightly packed,
+upright buffers convert in place.
+
+The capture hook temporarily owns the Wayland event stream. All captures
+finish before any overlay surface is created. This prevents a screenshot
+from showing the overlay and keeps configure events in the UI handler.
+The layer surfaces anchor to all four edges of each output and ignore
+exclusive zones so panels do not shrink the selection area. KDE keeps
+its existing xdg-shell window roles.
 
 ## Overlay composition and damage
 
@@ -93,6 +125,10 @@ clipboard fork.
 | `src/wl/client.zig` | registry discovery, outputs + xdg-output, seat/pointer/keyboard, wm-base ping |
 | `src/wl/shm.zig` | memfd-backed wl_shm pools and buffers |
 | `src/wl/clipboard.zig` | wl_data_source setup and the forked owner event loop |
+| `src/capture/backend.zig` | Capability detection, backend selection and single-output or overlay capture |
+| `src/capture/frame.zig` | BGRA8 frame and storage lifetime |
+| `src/capture/native.zig` | ext and wlr request and event handling |
+| `src/capture/pixels.zig` | Shared-memory negotiation, transform and channel conversion |
 | `src/kwin/bus.zig` | backend interface for ScreenShot2 (mockable) |
 | `src/kwin/sd_bus.zig` | minimal sd-bus wrapper loaded with dlopen; message building/parsing |
 | `src/kwin/screenshooter.zig` | pipe capture, stride/format validation, conversion to BGRA8 |
@@ -144,8 +180,7 @@ selection.
 takes the selection (`set_selection`) while the overlay is still focused,
 unmaps, encodes, assigns the payload to the clipboard state, drops the pools,
 then forks. The parent exits without touching the Wayland connection again;
-the child pumps the fd and answers `send` requests (any requests that arrived
-during encoding were queued in the socket buffer) until the selection is
+the child pumps the fd and answers `send` requests (requests received during unmap wait in a descriptor queue and later requests wait in the socket buffer) until the selection is
 replaced or a timeout fires.
 
 ## Coordinate spaces

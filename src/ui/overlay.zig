@@ -1,6 +1,6 @@
 //! Frozen drag-to-capture overlay for KDE Wayland.
 //!
-//! One fullscreen xdg_toplevel is mapped per output. The parent surface carries
+//! One layer surface or fullscreen toplevel per output. The parent surface carries
 //! the frozen frame; a single ARGB canvas above it dims everything outside the
 //! selection and leaves a transparent hole inside it, and draws the border and
 //! crosshair. A badge subsurface shows the pixel size.
@@ -22,8 +22,9 @@ const wire = @import("../wl/wire.zig");
 const protocol = @import("protocol");
 const wlclient = @import("../wl/client.zig");
 const shm = @import("../wl/shm.zig");
-const screenshooter = @import("../kwin/screenshooter.zig");
-const bus = @import("../kwin/bus.zig");
+const capture = @import("../capture/backend.zig");
+const Layer = protocol.zwlr_layer_surface_v1;
+const Shell = protocol.zwlr_layer_shell_v1;
 pub const selection = @import("selection.zig");
 const badge_mod = @import("badge.zig");
 
@@ -35,14 +36,13 @@ pub const Config = struct {
     show_size: bool = true,
     include_cursor: bool = false,
     min_size: i32 = 2,
-    demo: bool = false,
 };
 
 pub const Result = union(enum) {
     /// Selection fully inside one output: crop that frame directly.
     single: struct {
         output: *wlclient.Output,
-        frame: *screenshooter.Frame,
+        frame: *capture.Frame,
         rect: selection.Rect, // logical coordinates on that output
         mods: u32,
         serial: u32,
@@ -81,11 +81,12 @@ const Child = struct {
 const Overlay = struct {
     app: *App,
     output: *wlclient.Output,
-    frame: *screenshooter.Frame,
+    frame: *capture.Frame,
 
     surface: u32 = 0,
     xdg_surface: u32 = 0,
     toplevel: u32 = 0,
+    layer: u32 = 0,
     viewport: u32 = 0,
 
     configured_surface: bool = false,
@@ -97,7 +98,6 @@ const Overlay = struct {
     logical_w: i32 = 0,
     logical_h: i32 = 0,
 
-    pool: *shm.Pool = undefined,
     frame_buffer: u32 = 0,
 
     canvas: *Child = undefined,
@@ -113,9 +113,6 @@ const Overlay = struct {
     sel_rect: selection.Rect = .{},
     dragging: bool = false,
     built: bool = false,
-    /// Frame was drained straight into `pool` at capture time; buildChrome
-    /// must not allocate a pool or memcpy the frame into it.
-    frame_in_pool: bool = false,
     pools_live: bool = false,
     frame_cb: ?u32 = null,
     badge_text: [64]u8 = undefined,
@@ -152,8 +149,9 @@ pub const App = struct {
     a: std.mem.Allocator,
     client: *wlclient.Client,
     cfg: Config,
+    shell: u32 = 0,
     overlays: std.ArrayList(*Overlay) = .empty,
-    frames: std.ArrayList(*screenshooter.Frame) = .empty,
+    frames: std.ArrayList(*capture.Frame) = .empty,
 
     pointer: Pointer = .{},
     /// Pointer position in global logical coordinates (output origin +
@@ -176,6 +174,7 @@ pub const App = struct {
     pub fn deinit(self: *App) void {
         self.client.setUserHook(null, null);
         for (self.overlays.items) |ov| teardownOverlay(self, ov);
+        dropPools(self);
         self.overlays.deinit(self.a);
         for (self.frames.items) |f| {
             f.deinit();
@@ -200,7 +199,7 @@ pub const App = struct {
 pub fn start(
     a: std.mem.Allocator,
     client: *wlclient.Client,
-    backend: ?bus.Backend,
+    backend: ?*capture.Backend,
     cfg: Config,
 ) !*App {
     const app = try a.create(App);
@@ -210,36 +209,41 @@ pub fn start(
         .cfg = cfg,
         .started_ms = csys.nowMs(),
     };
+    errdefer app.deinit();
+    // Keep KWin's existing fullscreen path. Native backends can place the
+    // overlay independently of the window manager's tiling policy.
+    const native = if (backend) |b| b.kind != .kwin else blk: {
+        const caps = capture.Capabilities.detect(client);
+        break :blk caps.ext or caps.wlr;
+    };
+    if (native) app.shell = client.bindOptional(Shell.iface.name, &Shell.iface, 1);
     client.setUserHook(app, userEvent);
-    app.cursor_device = client.cursor_shape_device_id;
     // Seat capabilities may have arrived during discovery; make sure the
     // pointer/keyboard (and cursor-shape device) exist before we need input.
     client.refreshSeat() catch {};
     app.cursor_device = client.cursor_shape_device_id;
 
-    // Freeze first: capture every output before any overlay exists.
+    // Capture pumps the shared connection. Only start configuring surfaces
+    // after all captures so a configure cannot be eaten by the capture hook.
+    var outputs: std.ArrayList(*wlclient.Output) = .empty;
+    defer outputs.deinit(a);
     for (client.outputs.items) |o| {
-        if (o.removed or o.name().len == 0 or o.logical_w <= 0 or o.logical_h <= 0) continue;
-        var frame: screenshooter.Frame = undefined;
-        var frame_pool: ?*shm.Pool = null;
-        if (cfg.demo) {
-            frame = try synthFrame(a, o);
-        } else {
-            if (log.verbose) log.debug("capturing {s} ({d}x{d})", .{ o.name(), o.logical_w, o.logical_h });
-            const be = backend orelse return Error.NoOutputs;
-            const captured = captureIntoPool(app, o, be) catch |e| {
-                log.err("failed to capture {s}: {s}", .{ o.name(), @errorName(e) });
-                return e;
-            };
-            frame = captured.frame;
-            frame_pool = captured.pool;
-        }
-        const fptr = try a.create(screenshooter.Frame);
-        fptr.* = frame;
-        try app.frames.append(a, fptr);
-        try createWindow(app, o, fptr, frame_pool);
+        if (o.removed or o.logical_w <= 0 or o.logical_h <= 0) continue;
+        if (backend) |b| if (b.kind == .kwin and o.name().len == 0) continue;
+        try outputs.append(a, o);
+        const frame = try a.create(capture.Frame);
+        try app.frames.ensureUnusedCapacity(a, 1);
+        frame.* = if (backend) |b| b.captureOutput(o, cfg.include_cursor) catch |e| {
+            log.err("failed to capture {s}: {s}", .{ o.name(), @errorName(e) });
+            return e;
+        } else try synthFrame(a, o);
+        app.frames.appendAssumeCapacity(frame);
     }
-    if (app.overlays.items.len == 0) return Error.NoOutputs;
+    if (outputs.items.len == 0) return Error.NoOutputs;
+    for (outputs.items, app.frames.items) |o, frame| {
+        if (o.removed) return error.InvalidScreen;
+        try createWindow(app, o, frame);
+    }
 
     // Wait for configure events, then build the chrome and map the windows.
     const deadline = csys.nowMs() + 3000;
@@ -248,6 +252,7 @@ pub fn start(
         for (app.overlays.items) |ov| {
             if (!ov.configured_surface or !ov.configured_toplevel) all = false;
         }
+        if (app.cancelled) return error.Cancelled;
         if (all) break;
         if (csys.nowMs() > deadline) return Error.ConfigureTimeout;
         _ = client.pump(100) catch |e| return e;
@@ -259,30 +264,8 @@ pub fn start(
     return app;
 }
 
-/// Capture one output draining directly into a fresh wl_shm pool sized for
-/// the frame (converted in place there when needed), so the overlay never
-/// holds a second heap copy of the pixels.
-fn captureIntoPool(app: *App, output: *wlclient.Output, backend: bus.Backend) !struct {
-    frame: screenshooter.Frame,
-    pool: *shm.Pool,
-} {
-    var cap = try screenshooter.beginCapture(backend, output.name(), .{
-        .native_resolution = true,
-        .include_cursor = app.cfg.include_cursor,
-    });
-    const pool = shm.createPool(app.a, app.client, cap.capacity()) catch {
-        cap.abandon();
-        return Error.PoolFailed;
-    };
-    const frame = cap.finish(app.a, pool.map) catch |e| {
-        pool.deinit();
-        return e;
-    };
-    return .{ .frame = frame, .pool = pool };
-}
-
 /// Synthetic frame for `--demo` (no D-Bus/capture required).
-fn synthFrame(a: std.mem.Allocator, o: *wlclient.Output) !screenshooter.Frame {
+fn synthFrame(a: std.mem.Allocator, o: *wlclient.Output) !capture.Frame {
     const w: u32 = @intCast(@max(o.logical_w, 1));
     const h: u32 = @intCast(@max(o.logical_h, 1));
     const stride: u32 = w * 4;
@@ -317,33 +300,45 @@ fn synthFrame(a: std.mem.Allocator, o: *wlclient.Output) !screenshooter.Frame {
     };
 }
 
-fn createWindow(app: *App, output: *wlclient.Output, frame: *screenshooter.Frame, pool: ?*shm.Pool) !void {
+fn createWindow(app: *App, output: *wlclient.Output, frame: *capture.Frame) !void {
     const c = app.client;
     const ov = try app.a.create(Overlay);
     ov.* = .{ .app = app, .output = output, .frame = frame };
-    if (pool) |p| {
-        ov.pool = p;
-        ov.frame_in_pool = true;
-    }
 
     ov.surface = try c.conn.allocateId();
     try c.conn.register(ov.surface, &protocol.wl_surface.iface, @ptrCast(ov));
     try c.conn.request(c.compositor_id, &protocol.wl_compositor.iface, protocol.wl_compositor.Request.create_surface, &.{.{ .new_id = ov.surface }});
 
-    ov.xdg_surface = try c.conn.allocateId();
-    try c.conn.register(ov.xdg_surface, &protocol.xdg_surface.iface, @ptrCast(ov));
-    try c.conn.request(c.wm_base_id, &protocol.xdg_wm_base.iface, protocol.xdg_wm_base.Request.get_xdg_surface, &.{
-        .{ .new_id = ov.xdg_surface },
-        .{ .object = ov.surface },
-    });
+    if (app.shell != 0) {
+        ov.layer = try c.conn.allocateId();
+        try c.conn.register(ov.layer, &Layer.iface, @ptrCast(ov));
+        try c.conn.request(app.shell, &Shell.iface, Shell.Request.get_layer_surface, &.{
+            .{ .new_id = ov.layer },               .{ .object = ov.surface }, .{ .object = output.id },
+            .{ .uint = Shell.Enum.layer.overlay }, .{ .string = "zshot" },
+        });
+        const anchor = Layer.Enum.anchor;
+        try c.conn.request(ov.layer, &Layer.iface, Layer.Request.set_anchor, &.{
+            .{ .uint = anchor.top | anchor.bottom | anchor.left | anchor.right },
+        });
+        try c.conn.request(ov.layer, &Layer.iface, Layer.Request.set_size, &.{ .{ .uint = 0 }, .{ .uint = 0 } });
+        try c.conn.request(ov.layer, &Layer.iface, Layer.Request.set_exclusive_zone, &.{.{ .int = -1 }});
+        try c.conn.request(ov.layer, &Layer.iface, Layer.Request.set_keyboard_interactivity, &.{.{ .uint = Layer.Enum.keyboard_interactivity.exclusive }});
+    } else {
+        ov.xdg_surface = try c.conn.allocateId();
+        try c.conn.register(ov.xdg_surface, &protocol.xdg_surface.iface, @ptrCast(ov));
+        try c.conn.request(c.wm_base_id, &protocol.xdg_wm_base.iface, protocol.xdg_wm_base.Request.get_xdg_surface, &.{
+            .{ .new_id = ov.xdg_surface },
+            .{ .object = ov.surface },
+        });
 
-    ov.toplevel = try c.conn.allocateId();
-    try c.conn.register(ov.toplevel, &protocol.xdg_toplevel.iface, @ptrCast(ov));
-    try c.conn.request(ov.xdg_surface, &protocol.xdg_surface.iface, protocol.xdg_surface.Request.get_toplevel, &.{.{ .new_id = ov.toplevel }});
+        ov.toplevel = try c.conn.allocateId();
+        try c.conn.register(ov.toplevel, &protocol.xdg_toplevel.iface, @ptrCast(ov));
+        try c.conn.request(ov.xdg_surface, &protocol.xdg_surface.iface, protocol.xdg_surface.Request.get_toplevel, &.{.{ .new_id = ov.toplevel }});
 
-    try c.conn.request(ov.toplevel, &protocol.xdg_toplevel.iface, protocol.xdg_toplevel.Request.set_title, &.{.{ .string = "zshot" }});
-    try c.conn.request(ov.toplevel, &protocol.xdg_toplevel.iface, protocol.xdg_toplevel.Request.set_app_id, &.{.{ .string = "zshot" }});
-    try c.conn.request(ov.toplevel, &protocol.xdg_toplevel.iface, protocol.xdg_toplevel.Request.set_fullscreen, &.{.{ .object = output.id }});
+        try c.conn.request(ov.toplevel, &protocol.xdg_toplevel.iface, protocol.xdg_toplevel.Request.set_title, &.{.{ .string = "zshot" }});
+        try c.conn.request(ov.toplevel, &protocol.xdg_toplevel.iface, protocol.xdg_toplevel.Request.set_app_id, &.{.{ .string = "zshot" }});
+        try c.conn.request(ov.toplevel, &protocol.xdg_toplevel.iface, protocol.xdg_toplevel.Request.set_fullscreen, &.{.{ .object = output.id }});
+    }
     try c.conn.request(ov.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.commit, &.{});
 
     try app.overlays.append(app.a, ov);
@@ -371,24 +366,18 @@ fn buildChrome(app: *App, ov: *Overlay) !void {
     });
 
     const stride: u32 = ov.frame.stride;
-    if (ov.frame_in_pool) {
-        // Capture already drained (and converted) into this pool.
-        ov.frame_buffer = try shm.createBuffer(app.a, c, ov.pool.id, 0, ov.frame.width, ov.frame.height, stride, 0);
-    } else {
-        const size: usize = @as(usize, stride) * ov.frame.height;
-        ov.pool = try shm.createPool(app.a, c, size);
-        var row: u32 = 0;
-        while (row < ov.frame.height) : (row += 1) {
-            const off = @as(usize, row) * stride;
-            @memcpy(ov.pool.map[off .. off + stride], ov.frame.pixels[off .. off + stride]);
-        }
-        ov.frame_buffer = try shm.createBuffer(app.a, c, ov.pool.id, 0, ov.frame.width, ov.frame.height, stride, 0);
-
-        // The pixels now live in the shm mapping; avoid keeping a second copy.
+    // Native captures and KWin already use a pool. Only the synthetic
+    // demo frame needs to be moved from heap storage into shared memory.
+    if (ov.frame.pool == null) {
+        const pool = try shm.createPool(app.a, c, ov.frame.pixels.len);
+        @memcpy(pool.map, ov.frame.pixels);
         app.a.free(ov.frame.pixels);
-        ov.frame.pixels = ov.pool.map;
+        ov.frame.pool = pool;
+        ov.frame.pixels = pool.map;
+        ov.frame.storage = &.{};
         ov.frame.pixels_owned = false;
     }
+    ov.frame_buffer = try shm.createBuffer(app.a, c, ov.frame.pool.?.id, 0, ov.frame.width, ov.frame.height, stride, 0);
 
     app.req(ov.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.set_buffer_scale, &.{.{ .int = 1 }});
     app.req(ov.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.attach, &.{
@@ -981,7 +970,7 @@ pub fn dropPools(app: *App) void {
         if (ov.pools_live) {
             ov.badge_obj.deinit();
             ov.canvas_pool.deinit();
-            ov.pool.deinit();
+            ov.frame.dropPool();
             ov.pools_live = false;
         }
     }
@@ -994,10 +983,8 @@ pub fn teardown(app: *App) void {
 
 fn teardownOverlay(app: *App, ov: *Overlay) void {
     if (ov.surface == 0 or !ov.built) return;
-    if (ov.frame_cb) |id| {
-        app.client.conn.destroyProxy(id);
-        ov.frame_cb = null;
-    }
+    // The compositor can still deliver the pending callback during unmap.
+    ov.frame_cb = null;
 
     // Unmap first so the frozen frame/dim never flashes while children go away.
     app.req(ov.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.attach, &.{
@@ -1012,8 +999,12 @@ fn teardownOverlay(app: *App, ov: *Overlay) void {
         app.req(child.viewport, &protocol.wp_viewport.iface, protocol.wp_viewport.Request.destroy, &.{});
         app.req(child.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.destroy, &.{});
     }
-    app.req(ov.toplevel, &protocol.xdg_toplevel.iface, protocol.xdg_toplevel.Request.destroy, &.{});
-    app.req(ov.xdg_surface, &protocol.xdg_surface.iface, protocol.xdg_surface.Request.destroy, &.{});
+    if (ov.layer != 0) {
+        app.req(ov.layer, &Layer.iface, Layer.Request.destroy, &.{});
+    } else {
+        app.req(ov.toplevel, &protocol.xdg_toplevel.iface, protocol.xdg_toplevel.Request.destroy, &.{});
+        app.req(ov.xdg_surface, &protocol.xdg_surface.iface, protocol.xdg_surface.Request.destroy, &.{});
+    }
     app.req(ov.viewport, &protocol.wp_viewport.iface, protocol.wp_viewport.Request.destroy, &.{});
     app.req(ov.surface, &protocol.wl_surface.iface, protocol.wl_surface.Request.destroy, &.{});
 
@@ -1029,6 +1020,21 @@ fn userEvent(ctx: ?*anyopaque, proxy: wire.Proxy, opcode: u16, args: []const wir
         onPointer(app, opcode, args);
     } else if (proxy.iface == &protocol.wl_keyboard.iface) {
         onKeyboard(app, opcode, args);
+    } else if (proxy.iface == &Layer.iface) {
+        const ov: *Overlay = @ptrCast(@alignCast(proxy.data orelse return));
+        if (opcode == Layer.Event.closed) {
+            app.cancelled = true;
+        } else if (opcode == Layer.Event.configure) {
+            app.req(ov.layer, &Layer.iface, Layer.Request.ack_configure, &.{.{ .uint = args[0].uint }});
+            if (args[1].uint > 65535 or args[2].uint > 65535) {
+                app.fatal = error.InvalidFrame;
+                return;
+            }
+            ov.pending_w = @intCast(args[1].uint);
+            ov.pending_h = @intCast(args[2].uint);
+            ov.configured_surface = true;
+            ov.configured_toplevel = true;
+        }
     } else if (proxy.iface == &protocol.xdg_surface.iface) {
         const ov = overlayByXdgSurface(app, proxy.id) orelse return;
         if (opcode == protocol.xdg_surface.Event.configure) {
@@ -1172,13 +1178,7 @@ fn finishDrag(app: *App) void {
 }
 
 fn onKeyboard(app: *App, opcode: u16, args: []const wire.Value) void {
-    if (opcode == protocol.wl_keyboard.Event.keymap) {
-        // The keymap is an XKB file descriptor we do not need (we only use
-        // layout-independent keys and modifier bits); close it.
-        if (args.len >= 2) {
-            if (args[1].asFd()) |fd| csys.close(fd);
-        }
-    } else if (opcode == protocol.wl_keyboard.Event.enter) {
+    if (opcode == protocol.wl_keyboard.Event.enter) {
         if (args.len >= 1) {
             if (args[0].asUint()) |serial| {
                 app.keyboard.serial = serial;

@@ -87,7 +87,7 @@ pub fn install(a: std.mem.Allocator) Error!Installed {
         \\Type=Application
         \\Name=zshot
         \\GenericName=Screenshot Tool
-        \\Comment=Fast Wayland region screenshot for KDE Plasma
+        \\Comment=Fast Wayland region screenshot
         \\Exec={s}{s}{s}
         \\Icon=zshot
         \\Categories=Graphics;

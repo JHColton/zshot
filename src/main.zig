@@ -6,9 +6,7 @@ const csys = @import("csys.zig");
 const log = @import("log.zig");
 const config = @import("config.zig");
 const actions = @import("actions.zig");
-const bus = @import("kwin/bus.zig");
-const sd_bus = @import("kwin/sd_bus.zig");
-const screenshooter = @import("kwin/screenshooter.zig");
+const capture = @import("capture/backend.zig");
 const setup = @import("kwin/setup.zig");
 const png = @import("img/png.zig");
 const stitch = @import("img/stitch.zig");
@@ -18,10 +16,11 @@ const overlay_mod = @import("ui/overlay.zig");
 
 pub const version = "1.0.0";
 
-const Mode = enum { overlay, capture_file, selftest, setup, version, help, print_config, probe };
+const Mode = enum { overlay, capture_file, selftest, setup, version, help, print_config, list_backends, probe };
 
 const Cli = struct {
     mode: Mode = .overlay,
+    backend: capture.Kind = .auto,
     path: ?[]const u8 = null,
     output: ?[]const u8 = null,
     verbose: bool = false,
@@ -47,13 +46,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
 fn usage() void {
     const text =
-        \\zshot — fast Wayland screenshot utility for KDE Plasma
+        \\zshot — fast Wayland screenshot utility
         \\
         \\Usage: zshot [options]
         \\
         \\  (no options)             Freeze screens, drag to capture
         \\  --copy | --save | --both Override the default confirm action
-        \\  --full                   Capture the active screen without the overlay
+        \\  --full                   Save one screen (KWin active, otherwise first)
         \\  --output NAME            With --full/--capture-file: choose an output
         \\  --dir PATH               Save directory (default Pictures/Screenshots)
         \\  --filename TEMPLATE      Filename template (%Y %m %d %H %M %S %s)
@@ -63,11 +62,13 @@ fn usage() void {
         \\  --no-size                Hide the selection size badge
         \\  --include-cursor         Capture the pointer too
         \\  --no-notify              Do not send desktop notifications
-        \\  --capture-file PATH      Capture the active screen to PATH (no overlay)
+        \\  --capture-file PATH      Capture one screen to PATH (no overlay)
         \\  --print-config           Print effective configuration and exit
         \\  --demo                   Overlay + selection with synthetic frames (no capture)
+        \\  --backend NAME           auto (default), kwin, ext, or wlr
+        \\  --list-backends          Show available capture interfaces without capturing
         \\  --probe                  Low-level Wayland connect + global registry dump
-        \\  --selftest               Diagnose Wayland/D-Bus/KWin capture
+        \\  --selftest               Diagnose Wayland and test the selected backend
         \\  --setup                  Install the .desktop authorization for KWin
         \\  --verbose                Verbose diagnostics
         \\  --version, --help
@@ -116,6 +117,12 @@ fn parseArgs(a: std.mem.Allocator, init: std.process.Init.Minimal, cli: *Cli) !b
             cli.dim_opacity = std.fmt.parseFloat(f32, argv.items[i]) catch {
                 return fail("--dim-opacity expects a number between 0 and 1");
             };
+        } else if (std.mem.eql(u8, arg, "--backend")) {
+            i += 1;
+            if (i >= argv.items.len) return fail("--backend requires auto, kwin, ext, or wlr");
+            cli.backend = std.meta.stringToEnum(capture.Kind, argv.items[i]) orelse return fail("unknown backend (use auto, kwin, ext, or wlr)");
+        } else if (std.mem.eql(u8, arg, "--list-backends")) {
+            cli.mode = .list_backends;
         } else if (std.mem.eql(u8, arg, "--demo")) {
             cli.demo = true;
         } else if (std.mem.eql(u8, arg, "--selftest")) {
@@ -211,25 +218,31 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) u8 {
             break :blk 0;
         },
         .setup => runSetup(a),
-        .selftest => runSelftest(a, init),
+        .selftest => runSelftest(a, init, cli),
+        .list_backends => blk: {
+            const client = connectClientOrDiagnose(a, env(init, "WAYLAND_DISPLAY"), env(init, "XDG_RUNTIME_DIR"), .registry) orelse break :blk 3;
+            defer client.deinit();
+            capture.Capabilities.detect(client).report();
+            break :blk 0;
+        },
         .probe => runProbe(a, init),
         .capture_file => runCaptureFile(a, cli),
         .overlay => runOverlay(a, cli),
     };
 }
 
-fn optsFor(cli: Cli) bus.Options {
-    return .{ .native_resolution = true, .include_cursor = cli.include_cursor };
-}
-
 fn describeOpenError(e: anyerror) u8 {
     switch (e) {
-        bus.Error.LibraryMissing => {
+        error.NoCaptureBackend, error.BackendUnavailable => {
+            log.err("capture backend unavailable. Run zshot --list-backends or --probe", .{});
+            return 3;
+        },
+        error.LibraryMissing => {
             log.err("could not load libsystemd.so.0 (needed for KWin's D-Bus capture API)", .{});
             log.info("on Fedora this is provided by the systemd-libs package", .{});
             return 3;
         },
-        bus.Error.ConnectFailed => {
+        error.ConnectFailed => {
             log.err("could not connect to the session D-Bus", .{});
             log.info("are you running inside a Plasma Wayland session?", .{});
             return 3;
@@ -243,24 +256,28 @@ fn describeOpenError(e: anyerror) u8 {
 
 fn describeCaptureError(e: anyerror) u8 {
     switch (e) {
-        bus.Error.NotAuthorized => {
+        error.NotAuthorized => {
             log.err("KWin refused the capture: not authorized", .{});
             log.info("run `zshot --setup` once to install ~/.local/share/applications/zshot.desktop,", .{});
             log.info("then retry. (KWin matches the .desktop Exec against this executable.)", .{});
             return 3;
         },
-        bus.Error.InvalidScreen => {
-            log.err("KWin does not know that output name", .{});
+        error.InvalidScreen => {
+            log.err("unknown or disconnected output", .{});
             log.info("check the monitor name reported by your compositor (e.g. eDP-1)", .{});
             return 4;
         },
-        bus.Error.Cancelled => {
+        error.Cancelled => {
             log.info("capture cancelled", .{});
             return 1;
         },
-        bus.Error.LibraryMissing, bus.Error.ConnectFailed => return describeOpenError(e),
-        screenshooter.Error.Timeout => {
-            log.err("timed out waiting for KWin to write the capture", .{});
+        error.LibraryMissing, error.ConnectFailed => return describeOpenError(e),
+        error.UnsupportedShmFormat => {
+            log.err("the compositor did not offer a supported shared-memory capture format", .{});
+            return 4;
+        },
+        error.Timeout => {
+            log.err("timed out waiting for the screenshot", .{});
             return 4;
         },
         else => {
@@ -274,8 +291,9 @@ fn connectClientOrDiagnose(
     a: std.mem.Allocator,
     display: ?[]const u8,
     runtime_dir: ?[]const u8,
+    purpose: wlclient.Purpose,
 ) ?*wlclient.Client {
-    return wlclient.Client.connect(a, display, runtime_dir, null, null) catch |e| {
+    return wlclient.Client.connect(a, display, runtime_dir, purpose) catch |e| {
         explainWaylandConnectError(e);
         log.info("running low-level Wayland probe...", .{});
         wlclient.probe(a, display, runtime_dir) catch |pe| {
@@ -285,14 +303,10 @@ fn connectClientOrDiagnose(
     };
 }
 
-fn openBackend() bus.Error!sd_bus.SdBus {
-    return sd_bus.SdBus.open();
-}
-
 fn requireWayland() bool {
     if (csys.getenvStr("XDG_RUNTIME_DIR") == null) {
         log.err("WAYLAND_DISPLAY / XDG_RUNTIME_DIR are not set", .{});
-        log.info("run zshot from a terminal inside your Plasma Wayland session", .{});
+        log.info("run zshot from a terminal inside your Wayland session", .{});
         return false;
     }
     return true;
@@ -344,26 +358,22 @@ fn explainWaylandConnectError(e: anyerror) void {
     switch (e) {
         error.PermissionDenied, error.AccessDenied => log.info("the socket exists but is not accessible; are you running as another user / with sudo?", .{}),
         error.ConnectionRefused => log.info("a stale WAYLAND_DISPLAY socket is present; log out and back in, or unset WAYLAND_DISPLAY", .{}),
-        error.SocketNotFound, error.NotConnected => log.info("no Wayland socket found; check that this terminal belongs to the Plasma Wayland session", .{}),
+        error.SocketNotFound, error.NotConnected => log.info("no Wayland socket found; check that this terminal belongs to the Wayland session", .{}),
         else => {},
     }
     log.info("verify: `echo $XDG_SESSION_TYPE` must print wayland, not x11", .{});
-    log.info("run zshot from Konsole inside the session (not ssh, sudo, or a container)", .{});
+    log.info("run zshot from a terminal inside the session (not ssh, sudo, or a container)", .{});
 }
 
 fn runCaptureFile(a: std.mem.Allocator, cli: Cli) u8 {
     if (!requireWayland()) return 3;
     const cfg = effectiveConfig(a, cli);
 
-    var dbus = openBackend() catch |e| return describeOpenError(e);
-    defer dbus.close();
-    const backend = dbus.backend();
-
-    const opts = bus.Options{ .native_resolution = true, .include_cursor = cfg.include_cursor };
-    var frame = if (cli.output) |name|
-        screenshooter.captureScreen(a, backend, name, opts) catch |e| return describeCaptureError(e)
-    else
-        screenshooter.captureActive(a, backend, opts) catch |e| return describeCaptureError(e);
+    const client = connectClientOrDiagnose(a, csys.getenvStr("WAYLAND_DISPLAY"), csys.getenvStr("XDG_RUNTIME_DIR"), .capture) orelse return 3;
+    defer client.deinit();
+    var backend = capture.Backend.open(client, cli.backend) catch |e| return describeOpenError(e);
+    defer backend.close();
+    var frame = backend.captureOne(cli.output, cfg.include_cursor) catch |e| return describeCaptureError(e);
     defer frame.deinit();
 
     const path = cli.path orelse blk: {
@@ -425,7 +435,7 @@ fn runSetup(a: std.mem.Allocator) u8 {
     log.info("  Exec={s}", .{result.exe_path});
     log.info("installed icon {s}", .{result.icon_path});
     log.info("", .{});
-    log.info("Next: bind zshot to a shortcut", .{});
+    log.info("Bind zshot to a shortcut in your compositor. On KDE:", .{});
     log.info("  System Settings -> Keyboard -> Shortcuts -> Applications -> zshot", .{});
     log.info("  then set its trigger (e.g. Print).", .{});
     log.info("  Bind it to the zshot entry installed above; do not copy", .{});
@@ -452,7 +462,7 @@ fn runProbe(a: std.mem.Allocator, init: std.process.Init.Minimal) u8 {
     return 0;
 }
 
-fn runSelftest(a: std.mem.Allocator, init: std.process.Init.Minimal) u8 {
+fn runSelftest(a: std.mem.Allocator, init: std.process.Init.Minimal, cli: Cli) u8 {
     log.info("zshot {s} selftest (zig {d}.{d}.{d}, {s}-{s})", .{
         version,
         builtin.zig_version.major,
@@ -485,6 +495,7 @@ fn runSelftest(a: std.mem.Allocator, init: std.process.Init.Minimal) u8 {
         a,
         env(init, "WAYLAND_DISPLAY"),
         env(init, "XDG_RUNTIME_DIR"),
+        .overlay,
     ) orelse return 3;
     defer client.deinit();
     log.info("wayland: connected", .{});
@@ -500,18 +511,11 @@ fn runSelftest(a: std.mem.Allocator, init: std.process.Init.Minimal) u8 {
         });
     }
 
-    var dbus = openBackend() catch |e| return describeOpenError(e);
-    defer dbus.close();
-    const backend = dbus.backend();
-    log.info("D-Bus: connected", .{});
-
-    const opts = bus.Options{ .native_resolution = true, .include_cursor = false };
+    var backend = capture.Backend.open(client, cli.backend) catch |e| return describeOpenError(e);
+    defer backend.close();
+    log.info("backend: {s}", .{@tagName(backend.kind)});
     const t0 = csys.nowMs();
-    var frame = screenshooter.captureActive(a, backend, opts) catch |e| {
-        const code = describeCaptureError(e);
-        log.err("capture failed: {s}", .{@errorName(e)});
-        return if (code == 1) 1 else code;
-    };
+    var frame = backend.captureOne(cli.output, cli.include_cursor) catch |e| return describeCaptureError(e);
     defer frame.deinit();
     const capture_ms = csys.nowMs() - t0;
 
@@ -542,21 +546,16 @@ fn runOverlay(a: std.mem.Allocator, cli: Cli) u8 {
         a,
         csys.getenvStr("WAYLAND_DISPLAY"),
         csys.getenvStr("XDG_RUNTIME_DIR"),
-        null,
-        null,
+        .overlay,
     ) catch |e| {
         log.err("Wayland connect failed: {s}", .{@errorName(e)});
-        log.info("this must run inside a Plasma Wayland session", .{});
+        log.info("this must run inside a Wayland session", .{});
         return 3;
     };
     defer client.deinit();
 
-    var dbus_opt: ?sd_bus.SdBus = null;
-    if (!cli.demo) {
-        dbus_opt = openBackend() catch |e| return describeOpenError(e);
-    }
-    defer if (dbus_opt) |*d| d.close();
-    const backend: ?bus.Backend = if (dbus_opt) |*d| d.backend() else null;
+    var backend: ?capture.Backend = if (cli.demo) null else capture.Backend.open(client, cli.backend) catch |e| return describeOpenError(e);
+    defer if (backend) |*b| b.close();
 
     const ov_cfg = overlay_mod.Config{
         .dim = cfg.dim,
@@ -565,9 +564,8 @@ fn runOverlay(a: std.mem.Allocator, cli: Cli) u8 {
         .crosshair = cfg.crosshair,
         .show_size = cfg.show_size,
         .include_cursor = cfg.include_cursor,
-        .demo = cli.demo,
     };
-    const app = overlay_mod.start(a, client, backend, ov_cfg) catch |e| {
+    const app = overlay_mod.start(a, client, if (backend) |*b| b else null, ov_cfg) catch |e| {
         switch (e) {
             overlay_mod.Error.NoOutputs => log.err("no usable outputs found", .{}),
             overlay_mod.Error.ConfigureTimeout => log.err("timed out waiting for the compositor to configure the overlay", .{}),

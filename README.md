@@ -1,28 +1,45 @@
 # zshot
 
-A fast, native Wayland screenshot utility for **KDE Plasma 6**, written in Zig.
+A fast, native Wayland screenshot utility written in Zig.
 Press your hotkey: every monitor freezes, drag a region, release — the crop
 lands on your clipboard (or is saved, or both). Drags can span outputs.
 
-Status: v1.0.0, verified end-to-end on Fedora 45/KWin 6.7.x with a mixed-HiDPI
-setup (4K 10-bit at 1.75× plus 1080p at 1×). See [docs/architecture.md](docs/architecture.md)
-for design details.
+## Wayland support
+
+| Compositor | Capture path | Verification |
+| --- | --- | --- |
+| KDE Plasma 6 | KWin ScreenShot2 | Existing Fedora 45 / KWin 6.7.x workflow. Mock capture tests pass. |
+| Sway | ext or wlr | Both tested under headless Sway 1.11 with two outputs. |
+| Niri | wlr | Tested capture and drag-to-save under nested Niri 25.11. |
+| Hyprland | ext or wlr | Implemented through the shared protocols. Needs a live desktop check. |
+| COSMIC | ext | Implemented through the shared protocols. Needs a live desktop check. |
+
+Run `zshot --list-backends` to see what the session advertises without
+taking a screenshot. Run `zshot --selftest` to verify actual capture.
+See [Wayland testing](docs/wayland-testing.md) for details and limitations.
 
 ## Install
 
-Requires Fedora 45 KDE Plasma 6 on Wayland. At runtime: glibc and
-`libsystemd.so.0`; PNG compression uses the system `libz.so.1` when available
-(built-in fallback otherwise). To build: Zig **0.16.0** or **0.17.1**.
+Build on Linux with Zig 0.16.0 or 0.17.1. The GNU build uses glibc.
+Only KWin capture requires `libsystemd.so.0`. PNG compression uses
+`libz.so.1` when available, with a built-in fallback.
 
 ```sh
-zig build -Doptimize=ReleaseSafe   # add -Dtarget=aarch64-linux-gnu.2.39 to cross-compile
+zig build -Doptimize=ReleaseSafe
 install -Dm755 zig-out/bin/zshot ~/.local/bin/zshot
-zshot --setup        # installs the .desktop entry + app icon
-zshot --selftest     # should report: selftest: OK
+zshot --list-backends
+zshot --setup        # required on KDE, optional elsewhere for the icon and launcher
+zshot --selftest
 ```
 
-The binary is a single ~0.63 MB stripped executable (including the embedded
-app icon); no libwayland/GTK/Qt/PipeWire.
+The single executable includes the icon and the Wayland client. Capture
+requires no external screenshot tools, libwayland, GTK, Qt or PipeWire.
+
+On Sway, Hyprland, COSMIC and Niri, bind your preferred shortcut to the
+installed executable in your compositor settings. For example, add
+`bindsym Print exec ~/.local/bin/zshot` to your Sway configuration.
+
+### KDE authorization and shortcuts
 
 KWin only accepts captures from executables declared in a `.desktop` file.
 `--setup` writes that file (canonical `Exec=` path for the running binary,
@@ -45,9 +62,11 @@ zshot --copy | --save | --both
 zshot --dir PATH           # save directory (default: <Pictures>/Screenshots)
 zshot --filename TEMPLATE  # %Y %m %d %H %M %S %s (epoch) %%
 zshot --include-cursor     # capture the pointer in stills too
-zshot --full               # capture the active screen without the overlay (saves)
-zshot --output NAME        # with --full/--capture-file: choose an output
-zshot --capture-file PATH  # capture the active screen to a file
+zshot --list-backends      # report interfaces and automatic selection
+zshot --backend NAME       # auto, kwin, ext, wlr
+zshot --full               # save one output (active on KWin, first elsewhere)
+zshot --output NAME        # choose an output for --full, --capture-file or --selftest
+zshot --capture-file PATH  # capture one output to a file
 zshot --no-dim | --dim-opacity N | --no-crosshair | --no-size
 zshot --no-notify
 zshot --demo               # overlay with synthetic frames (no capture)
@@ -83,20 +102,21 @@ CLI flags override the file and the Shift/Ctrl modifiers.
 
 ## How it works
 
-KWin has no `wlr-screencopy`/`ext-image-copy-capture`, so zshot uses its
-supported `org.kde.KWin.ScreenShot2` D-Bus API (via sd-bus loaded at runtime),
-captures every output *before* mapping any window, and shows the frozen frames
-in fullscreen toplevels with a dim/hole canvas above them. Repaints touch only
-changed bands, so selection cost follows pointer movement, not area. Frames
-are drained straight into wl_shm pools and converted to BGRA in place;
-PNG uses adaptive row filters with zlib compression. Spanning selections are
-stitched at the highest scale present with transparent dead-space pockets.
-No portals, no PipeWire, no external tools.
+zshot checks the Wayland registry for output capture protocols and uses
+KWin's D-Bus service on Plasma. It captures all outputs before mapping the
+overlay. Native Wayland capture uses layer-shell when available, with
+fullscreen toplevels as a fallback. KWin keeps its fullscreen toplevels.
+Repaints touch only changed bands. Spanning selections are stitched at
+the highest scale present with transparent gaps between outputs. See
+[architecture](docs/architecture.md) for the capture and rendering details.
 
 ## Known limitations
 
-- **KDE-only.** GNOME/Mutter is not supported (no portal fallback yet).
-- **Freeze is an overlay, not a compositor freeze** — KWin may briefly animate
+- GNOME/Mutter and X11 are unsupported. There is no portal backend.
+- Native Wayland capture needs a compatible shared-memory format. DMA-BUF-only capture is unsupported.
+- For unattended capture on multiple monitors, set `--output NAME`. The
+  native protocols do not identify the active output.
+- The frozen image is an overlay. KWin may briefly animate
   the fullscreen window depending on Plasma settings; always-visible panels
   can stay above it.
 - **10-bit/HDR outputs are saved as 8-bit sRGB** (no color-management metadata).
@@ -110,7 +130,7 @@ No portals, no PipeWire, no external tools.
 | --- | --- |
 | `KWin refused the capture: not authorized` | `zshot --setup`, then `kbuildsycoca6` or re-login |
 | `could not load libsystemd.so.0` | install `systemd-libs` (normally present) |
-| Environment/connect errors | Run in a Konsole inside the Plasma session, not SSH/sudo/Flatpak; `--selftest`/`--probe` print the session environment and sockets (a stale `WAYLAND_DISPLAY` is okay — zshot scans `wayland-0..9`) |
+| Environment/connect errors | Run from a terminal inside the Wayland session; `--selftest`/`--probe` print the session environment and sockets (a stale `WAYLAND_DISPLAY` is okay — zshot scans `wayland-0..9`) |
 | Overlay appears but keys don't work | The window needs focus; click the overlay once. Dragging still works |
 | Capture is black/stale, or anything else | `zshot --verbose --selftest`; `--demo` isolates overlay vs capture. Please include the output when reporting |
 
@@ -121,10 +141,11 @@ zig build test                       # unit tests (macOS or Linux)
 zig build -Doptimize=ReleaseSafe     # the binary
 ```
 
-Layout: `src/wl` (Wayland wire + client), `src/ui` (overlay/selection/badge),
+Layout: `src/capture` (backend detection, native capture and pixel conversion),
+`src/wl` (Wayland wire + client), `src/ui` (overlay/selection/badge),
 `src/kwin` (sd-bus + ScreenShot2), `src/img` (PNG/stitch/resample),
 `tools/protogen` (protocol XML → Zig metadata). See
 [docs/architecture.md](docs/architecture.md).
 
-License: MIT. Vendored protocol XML is MIT (wayland/wayland-protocols);
+License: MIT. Vendored protocol XML is MIT (wayland/wayland-protocols and swaywm/wlr-protocols);
 bitmap font data is public domain.

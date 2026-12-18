@@ -15,29 +15,7 @@ const csys = @import("../csys.zig");
 const bus = @import("bus.zig");
 const log = @import("../log.zig");
 
-pub const Frame = struct {
-    a: std.mem.Allocator,
-    width: u32,
-    height: u32,
-    stride: u32,
-    format: u32,
-    scale: f64,
-    screen: []u8,
-    pixels: []u8,
-    /// Full allocation backing `pixels` when `pixels_owned` (the pixel
-    /// slice may be a shorter view after in-place conversion shrinks the
-    /// source). Empty when the caller owns the destination buffer (e.g. a
-    /// wl_shm pool drained into directly).
-    storage: []u8 = &.{},
-    pixels_owned: bool = true,
-
-    pub fn deinit(self: *Frame) void {
-        self.a.free(self.screen);
-        if (self.pixels_owned) {
-            self.a.free(if (self.storage.len > 0) self.storage else self.pixels);
-        }
-    }
-};
+pub const Frame = @import("../capture/frame.zig").Frame;
 
 pub const Error = bus.Error || error{
     PipeFailed,

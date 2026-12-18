@@ -5,7 +5,10 @@ test "protocol metadata was generated" {
     try std.testing.expect(protocol.interfaces.len > 30);
     try std.testing.expect(protocol.find("wl_display") != null);
     try std.testing.expect(protocol.find("xdg_toplevel") != null);
-    try std.testing.expect(protocol.find("zwlr_layer_shell_v1") == null);
+    try std.testing.expect(protocol.find("zwlr_layer_shell_v1") != null);
+    try std.testing.expect(protocol.find("ext_output_image_capture_source_manager_v1") != null);
+    try std.testing.expect(protocol.find("ext_image_copy_capture_manager_v1") != null);
+    try std.testing.expect(protocol.find("zwlr_screencopy_manager_v1") != null);
 }
 
 test "known opcodes" {
@@ -17,6 +20,7 @@ test "known opcodes" {
 
 test {
     _ = @import("wl/wire_test.zig");
+    _ = @import("wl/clipboard.zig");
 }
 
 test {
@@ -37,4 +41,10 @@ test {
 test {
     _ = @import("config.zig");
     _ = @import("actions.zig");
+}
+
+test {
+    _ = @import("capture/backend.zig");
+    _ = @import("capture/native.zig");
+    _ = @import("capture/pixels.zig");
 }

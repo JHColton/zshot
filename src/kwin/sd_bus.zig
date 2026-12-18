@@ -103,6 +103,23 @@ pub const SdBus = struct {
         self.lib.close();
     }
 
+    /// Probe ownership without activating services or requesting a screenshot.
+    pub fn hasKWin(self: *SdBus) bool {
+        return self.hasOwner("org.kde.KWin.ScreenShot2") or self.hasOwner("org.kde.KWin");
+    }
+
+    fn hasOwner(self: *SdBus, name: [*:0]const u8) bool {
+        var message: ?*anyopaque = null;
+        if (self.new_method_call(self.connection, &message, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner") < 0) return false;
+        defer _ = self.message_unref(message);
+        if (self.append_basic(message.?, 's', @ptrCast(name)) < 0) return false;
+        var reply: ?*anyopaque = null;
+        if (self.call(self.connection, message.?, 1_000_000, null, &reply) < 0) return false;
+        defer _ = self.message_unref(reply);
+        var present: c_int = 0;
+        return self.read_basic(reply.?, 'b', &present) > 0 and present != 0;
+    }
+
     pub fn backend(self: *SdBus) bus.Backend {
         return .{
             .ctx = @ptrCast(self),
